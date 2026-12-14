@@ -22,6 +22,8 @@ import src.verify_ui as verify_ui
 import src.features as features
 import src.train_baselines as train_baselines
 import src.train_finetune as train_finetune
+import src.calibration as calibration
+import src.evaluate as evaluate
 from src.data_inat import (
     MANIFEST_COLUMNS,
     observer_grouped_split,
@@ -4576,6 +4578,7 @@ class TestFinetuneResNet50(unittest.TestCase):
             "val_probs",
             "val_labels",
             "val_preds",
+            "val_paths",
             "use_tta",
         }
 
@@ -4691,6 +4694,13 @@ class TestFinetuneResNet50(unittest.TestCase):
             np.testing.assert_array_equal(
                 outputs[f"{prefix}_preds"], np.argmax(expected, axis=1)
             )
+            with (project_root / "data" / "manifests" / manifest_name).open(
+                newline="", encoding="utf-8"
+            ) as handle:
+                expected_paths = np.asarray(
+                    [row["image_path"] for row in csv.DictReader(handle)]
+                )
+            np.testing.assert_array_equal(outputs[f"{prefix}_paths"], expected_paths)
             np.testing.assert_allclose(
                 outputs[f"{prefix}_probs"].sum(axis=1),
                 np.ones(len(expected_labels)),
@@ -4885,6 +4895,7 @@ class TestFinetuneResNet50(unittest.TestCase):
                     "test_probs",
                     "test_labels",
                     "test_preds",
+                    "test_paths",
                 }
                 self.assertTrue(
                     (expected_npz_keys | expected_test_keys).issubset(outputs.files)
@@ -5068,7 +5079,9 @@ class TestFinetuneResNet50(unittest.TestCase):
         from unittest.mock import Mock
 
         class TinyResNet(nn.Module):
-            def __init__(self, *, non_finite_logits=False):
+            def __init__(
+                self, *, non_finite_logits=False, non_finite_after_validation=False
+            ):
                 super().__init__()
                 self.conv1 = nn.Conv2d(3, 2, kernel_size=1, bias=False)
                 self.bn1 = nn.BatchNorm2d(2)
@@ -5078,10 +5091,17 @@ class TestFinetuneResNet50(unittest.TestCase):
                 self.layer4 = nn.Linear(2, 2048)
                 self.fc = nn.Linear(2048, 1000)
                 self.non_finite_logits = non_finite_logits
+                self.non_finite_after_validation = non_finite_after_validation
+                self.eval_forward_calls = 0
 
             def forward(self, images):
-                if not self.training and self.non_finite_logits:
-                    return images.new_full((len(images), 10), float("nan"))
+                if not self.training:
+                    self.eval_forward_calls += 1
+                    if self.non_finite_logits or (
+                        self.non_finite_after_validation
+                        and self.eval_forward_calls >= 2
+                    ):
+                        return images.new_full((len(images), 10), float("nan"))
                 features = self.conv1(images)
                 features = self.bn1(features)
                 features = self.layer1(features)
@@ -5092,38 +5112,40 @@ class TestFinetuneResNet50(unittest.TestCase):
                 ).flatten(1)
                 return self.fc(self.layer4(features))
 
-        def make_project(root):
+        def write_split(root, split, samples):
             manifests_dir = root / "data" / "manifests"
-            manifests_dir.mkdir(parents=True)
+            manifests_dir.mkdir(parents=True, exist_ok=True)
             images_dir = root / "data" / "images"
-            rows_by_split = {
-                "train": ((0, 40), (1, 90)),
-                "val": ((0, 60), (1, 120)),
-            }
-            for split, samples in rows_by_split.items():
-                split_dir = images_dir / split
-                split_dir.mkdir(parents=True)
-                rows = []
-                for index, (label, intensity) in enumerate(samples):
-                    image_path = split_dir / f"{split}-{index}.jpg"
-                    Image.new(
-                        "RGB", (32, 32), color=(intensity, 100, 160)
-                    ).save(image_path, format="JPEG")
-                    rows.append(
-                        {
-                            "image_path": str(image_path.relative_to(root)),
-                            "label_idx": label,
-                            "label_slug": f"class_{label}",
-                        }
-                    )
-                with (manifests_dir / f"{split}.csv").open(
-                    "w", newline="", encoding="utf-8"
-                ) as handle:
-                    writer = csv.DictWriter(
-                        handle, fieldnames=["image_path", "label_idx", "label_slug"]
-                    )
-                    writer.writeheader()
-                    writer.writerows(rows)
+            split_dir = images_dir / split
+            split_dir.mkdir(parents=True, exist_ok=True)
+            rows = []
+            for index, (label, intensity) in enumerate(samples):
+                image_path = split_dir / f"{split}-{index}.jpg"
+                Image.new(
+                    "RGB", (32, 32), color=(intensity, 100, 160)
+                ).save(image_path, format="JPEG")
+                rows.append(
+                    {
+                        "image_path": str(image_path.relative_to(root)),
+                        "label_idx": label,
+                        "label_slug": f"class_{label}",
+                    }
+                )
+            manifest_name = (
+                "test_verified.csv" if split == "test_verified" else f"{split}.csv"
+            )
+            with (manifests_dir / manifest_name).open(
+                "w", newline="", encoding="utf-8"
+            ) as handle:
+                writer = csv.DictWriter(
+                    handle, fieldnames=["image_path", "label_idx", "label_slug"]
+                )
+                writer.writeheader()
+                writer.writerows(rows)
+
+        def make_project(root):
+            write_split(root, "train", ((0, 40), (1, 90)))
+            write_split(root, "val", ((0, 60), (1, 120)))
 
         def assert_no_model_outputs(root):
             self.assertFalse(
@@ -5234,4 +5256,1240 @@ class TestFinetuneResNet50(unittest.TestCase):
             self.assertEqual(checkpoint_path.read_bytes(), original_checkpoint_bytes)
             self.assertFalse(
                 (project_root / "artifacts" / "metrics" / "finetuned_logits.npz").exists()
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            make_project(project_root)
+            write_split(project_root, "test_verified", ((0, 180), (1, 220)))
+
+            checkpoint_path = (
+                project_root
+                / "artifacts"
+                / "checkpoints"
+                / "resnet50_finetuned.pt"
+            )
+            logits_path = (
+                project_root / "artifacts" / "metrics" / "finetuned_logits.npz"
+            )
+            checkpoint_path.parent.mkdir(parents=True)
+            logits_path.parent.mkdir(parents=True)
+            checkpoint_sentinel = b"existing-finetuned-checkpoint"
+            logits_sentinel = b"existing-finetuned-logits"
+            checkpoint_path.write_bytes(checkpoint_sentinel)
+            logits_path.write_bytes(logits_sentinel)
+
+            model = TinyResNet(non_finite_after_validation=True)
+            with patch.object(train_finetune, "resnet50", return_value=model):
+                with self.assertRaises(ValueError):
+                    train_finetune.train_finetune(
+                        project_root,
+                        epochs=1,
+                        batch_size=2,
+                        num_workers=0,
+                        pretrained=False,
+                        include_test=True,
+                    )
+
+            self.assertEqual(checkpoint_path.read_bytes(), checkpoint_sentinel)
+            self.assertEqual(logits_path.read_bytes(), logits_sentinel)
+
+
+class TestCalibrationAndEvaluation(unittest.TestCase):
+    # Catches incorrect bounded temperature fitting, calibration metrics, and input validation.
+    def test_temperature_scaling_improves_overconfident_nll_and_ece(self):
+        from scipy.optimize import minimize_scalar
+
+        rng = np.random.default_rng(20261214)
+        base_logits = rng.normal(loc=0.0, scale=1.25, size=(5000, 10))
+
+        def softmax(logits):
+            shifted = logits - np.max(logits, axis=1, keepdims=True)
+            exponentials = np.exp(shifted)
+            return exponentials / exponentials.sum(axis=1, keepdims=True)
+
+        true_probabilities = softmax(base_logits)
+        val_labels = np.asarray(
+            [rng.choice(10, p=probabilities) for probabilities in true_probabilities],
+            dtype=np.int64,
+        )
+        val_logits = 3.0 * base_logits
+
+        def reference_nll(logits, labels, temperature):
+            scaled_logits = logits / temperature
+            row_maxima = np.max(scaled_logits, axis=1)
+            log_normalizers = row_maxima + np.log(
+                np.exp(scaled_logits - row_maxima[:, None]).sum(axis=1)
+            )
+            return float(
+                np.mean(
+                    log_normalizers
+                    - scaled_logits[np.arange(len(labels)), labels]
+                )
+            )
+
+        reference_fit = minimize_scalar(
+            lambda temperature: reference_nll(val_logits, val_labels, temperature),
+            bounds=(0.2, 5.0),
+            method="bounded",
+            options={"xatol": 1e-12},
+        )
+        expected_temperature = float(reference_fit.x)
+        self.assertGreater(expected_temperature, 2.5)
+        self.assertLess(expected_temperature, 3.5)
+
+        temperature = calibration.fit_temperature(val_logits, val_labels)
+        self.assertTrue(math.isfinite(temperature))
+        self.assertGreaterEqual(temperature, 0.2)
+        self.assertLessEqual(temperature, 5.0)
+        self.assertAlmostEqual(temperature, expected_temperature, delta=1e-4)
+
+        probabilities_before = softmax(val_logits)
+        probabilities_after = softmax(val_logits / temperature)
+        self.assertLess(
+            reference_nll(val_logits / temperature, val_labels, 1.0),
+            reference_nll(val_logits, val_labels, 1.0),
+        )
+        self.assertLess(
+            calibration.compute_ece(probabilities_after, val_labels, n_bins=10),
+            calibration.compute_ece(probabilities_before, val_labels, n_bins=10),
+        )
+
+        self.assertAlmostEqual(
+            calibration.fit_temperature(0.05 * base_logits, val_labels),
+            0.2,
+            delta=1e-4,
+        )
+        self.assertAlmostEqual(
+            calibration.fit_temperature(20.0 * base_logits, val_labels),
+            5.0,
+            delta=1e-4,
+        )
+
+        hand_probabilities = np.empty((5, 20), dtype=np.float64)
+        hand_probabilities[0] = 0.05
+        hand_probabilities[1] = 0.9 / 19.0
+        hand_probabilities[1, 0] = 0.10
+        hand_probabilities[2] = 0.45 / 19.0
+        hand_probabilities[2, 0] = 0.55
+        hand_probabilities[3] = 0.08 / 19.0
+        hand_probabilities[3, 0] = 0.92
+        hand_probabilities[4] = 0.0
+        hand_probabilities[4, 0] = 1.0
+        hand_labels = np.asarray([0, 1, 1, 0, 0], dtype=np.int64)
+        expected_ece = (
+            (2.0 / 5.0) * abs(0.5 - ((0.05 + 0.10) / 2.0))
+            + (1.0 / 5.0) * abs(0.0 - 0.55)
+            + (2.0 / 5.0) * abs(1.0 - ((0.92 + 1.00) / 2.0))
+        )
+        self.assertAlmostEqual(
+            calibration.compute_ece(hand_probabilities, hand_labels, n_bins=10),
+            expected_ece,
+            places=7,
+        )
+
+        invalid_logits = []
+        nan_logits = val_logits[:2].copy()
+        nan_logits[0, 0] = np.nan
+        invalid_logits.append(nan_logits)
+        inf_logits = val_logits[:2].copy()
+        inf_logits[0, 0] = np.inf
+        invalid_logits.append(inf_logits)
+        for bad_logits in invalid_logits:
+            with self.subTest(invalid_logits=bad_logits[0, 0]):
+                with self.assertRaises(ValueError):
+                    calibration.fit_temperature(bad_logits, val_labels[:2])
+
+        with self.assertRaises(ValueError):
+            calibration.fit_temperature(val_logits[:2], val_labels[:1])
+        with self.assertRaises(ValueError):
+            calibration.fit_temperature(
+                np.empty((0, 10), dtype=np.float64),
+                np.empty((0,), dtype=np.int64),
+            )
+        for invalid_label in (-1, 10):
+            with self.subTest(invalid_label=invalid_label):
+                with self.assertRaises(ValueError):
+                    calibration.fit_temperature(
+                        val_logits[:1], np.asarray([invalid_label], dtype=np.int64)
+                    )
+
+    def test_select_abstention_threshold_meets_target_or_falls_back_cleanly(self):
+        from scipy.optimize import minimize_scalar
+
+        threshold_grid = np.linspace(0.0, 0.99, 100)
+
+        def probabilities_with_confidences(confidences, correct):
+            probabilities = np.empty((len(confidences), 10), dtype=np.float64)
+            for row, (confidence, is_correct) in enumerate(zip(confidences, correct)):
+                probabilities[row] = (1.0 - confidence) / 9.0
+                probabilities[row, 0] = confidence
+            labels = np.asarray(
+                [0 if is_correct else 1 for is_correct in correct], dtype=np.int64
+            )
+            return probabilities, labels
+
+        feasible_confidences = (
+            [threshold_grid[95]] * 5
+            + [threshold_grid[70]] * 15
+            + [threshold_grid[50]] * 5
+        )
+        feasible_correct = [True] * 5 + [True] * 13 + [False] * 2 + [False] * 5
+        feasible_probabilities, feasible_labels = probabilities_with_confidences(
+            feasible_confidences, feasible_correct
+        )
+
+        def threshold_metrics(probabilities, labels, threshold):
+            confidences = np.max(probabilities, axis=1)
+            predictions = np.argmax(probabilities, axis=1)
+            accepted = confidences >= threshold
+            coverage = float(np.mean(accepted))
+            accuracy = float(np.mean(predictions[accepted] == labels[accepted]))
+            return accuracy, coverage
+
+        self.assertEqual(
+            threshold_metrics(feasible_probabilities, feasible_labels, threshold_grid[95]),
+            (1.0, 0.2),
+        )
+        self.assertEqual(
+            threshold_metrics(feasible_probabilities, feasible_labels, threshold_grid[70]),
+            (0.9, 0.8),
+        )
+        self.assertEqual(
+            threshold_metrics(feasible_probabilities, feasible_labels, threshold_grid[50]),
+            (0.72, 1.0),
+        )
+        feasible_result = calibration.select_abstention_threshold(
+            feasible_probabilities, feasible_labels, target_accuracy=0.90
+        )
+        self.assertIs(feasible_result["target_met"], True)
+        self.assertTrue(math.isclose(feasible_result["threshold"], 0.70, abs_tol=1e-9))
+        self.assertTrue(math.isclose(feasible_result["accuracy"], 0.90, abs_tol=1e-9))
+        self.assertTrue(math.isclose(feasible_result["coverage"], 0.80, abs_tol=1e-9))
+
+        for invalid_thresholds in (
+            np.asarray([-0.1, 0.5]),
+            np.asarray([0.5, 1.0]),
+        ):
+            with self.subTest(invalid_thresholds=invalid_thresholds):
+                with self.assertRaises(ValueError):
+                    calibration.select_abstention_threshold(
+                        feasible_probabilities,
+                        feasible_labels,
+                        target_accuracy=0.90,
+                        thresholds=invalid_thresholds,
+                    )
+
+        low_confidence_probabilities = np.asarray(
+            [[0.60, *([0.40 / 9.0] * 9)]], dtype=np.float64
+        )
+        with self.assertRaises(ValueError):
+            calibration.select_abstention_threshold(
+                low_confidence_probabilities,
+                np.asarray([0], dtype=np.int64),
+                target_accuracy=0.90,
+                thresholds=np.asarray([0.95, 0.99]),
+            )
+
+        fallback_confidences = (
+            [threshold_grid[95]] * 2
+            + [threshold_grid[80]] * 2
+            + [threshold_grid[60]] * 4
+        )
+        fallback_correct = (
+            [True, False] + [True, True] + [True, True, True, False]
+        )
+        fallback_probabilities, fallback_labels = probabilities_with_confidences(
+            fallback_confidences, fallback_correct
+        )
+        self.assertEqual(
+            threshold_metrics(fallback_probabilities, fallback_labels, threshold_grid[95]),
+            (0.5, 0.25),
+        )
+        self.assertEqual(
+            threshold_metrics(fallback_probabilities, fallback_labels, threshold_grid[80]),
+            (0.75, 0.5),
+        )
+        self.assertEqual(
+            threshold_metrics(fallback_probabilities, fallback_labels, threshold_grid[60]),
+            (0.75, 1.0),
+        )
+        fallback_result = calibration.select_abstention_threshold(
+            fallback_probabilities, fallback_labels, target_accuracy=0.90
+        )
+        self.assertIs(fallback_result["target_met"], False)
+        self.assertTrue(math.isclose(fallback_result["threshold"], 0.60, abs_tol=1e-9))
+        self.assertTrue(math.isclose(fallback_result["accuracy"], 0.75, abs_tol=1e-9))
+        self.assertTrue(math.isclose(fallback_result["coverage"], 1.00, abs_tol=1e-9))
+
+        rng = np.random.default_rng(87012)
+        base_logits = rng.normal(loc=0.0, scale=1.25, size=(500, 10))
+
+        def softmax(logits):
+            shifted = logits - np.max(logits, axis=1, keepdims=True)
+            exponentials = np.exp(shifted)
+            return exponentials / exponentials.sum(axis=1, keepdims=True)
+
+        labels_distribution = softmax(base_logits)
+        val_labels = np.asarray(
+            [rng.choice(10, p=row) for row in labels_distribution], dtype=np.int64
+        )
+        val_logits = 3.0 * base_logits
+
+        def reference_nll(logits, labels):
+            maxima = np.max(logits, axis=1)
+            log_normalizers = maxima + np.log(
+                np.exp(logits - maxima[:, None]).sum(axis=1)
+            )
+            return float(
+                np.mean(log_normalizers - logits[np.arange(len(labels)), labels])
+            )
+
+        def reference_ece(probabilities, labels):
+            confidences = np.max(probabilities, axis=1)
+            predictions = np.argmax(probabilities, axis=1)
+            total_error = 0.0
+            for bin_index in range(10):
+                lower = bin_index / 10.0
+                upper = (bin_index + 1) / 10.0
+                in_bin = (confidences > lower) & (confidences <= upper)
+                if bin_index == 9:
+                    in_bin |= confidences == 1.0
+                if np.any(in_bin):
+                    bin_accuracy = np.mean(predictions[in_bin] == labels[in_bin])
+                    bin_confidence = np.mean(confidences[in_bin])
+                    total_error += np.mean(in_bin) * abs(
+                        float(bin_accuracy) - float(bin_confidence)
+                    )
+            return float(total_error)
+
+        def reference_threshold(probabilities, labels, target_accuracy):
+            confidences = np.max(probabilities, axis=1)
+            predictions = np.argmax(probabilities, axis=1)
+            candidates = []
+            for threshold in threshold_grid:
+                accepted = confidences >= threshold
+                if not np.any(accepted):
+                    continue
+                coverage = float(np.mean(accepted))
+                accuracy = float(np.mean(predictions[accepted] == labels[accepted]))
+                candidates.append((float(threshold), accuracy, coverage))
+            candidates.append((1.0, 0.0, 0.0))
+            feasible = [candidate for candidate in candidates if candidate[1] >= target_accuracy]
+            if feasible:
+                return max(feasible, key=lambda item: (item[2], item[0]))
+            return max(candidates, key=lambda item: (item[1], item[2], item[0]))
+
+        reference_temperature = minimize_scalar(
+            lambda temperature: reference_nll(val_logits / temperature, val_labels),
+            bounds=(0.2, 5.0),
+            method="bounded",
+            options={"xatol": 1e-12},
+        ).x
+        val_probabilities_before = softmax(val_logits)
+        val_probabilities_after = softmax(val_logits / reference_temperature)
+        reference_tau, reference_accuracy, reference_coverage = reference_threshold(
+            val_probabilities_after, val_labels, target_accuracy=0.90
+        )
+        expected_metrics = {
+            "temperature": float(reference_temperature),
+            "threshold": reference_tau,
+            "val_acc_at_tau": reference_accuracy,
+            "val_coverage_at_tau": reference_coverage,
+            "target_accuracy": 0.90,
+            "target_met": reference_accuracy >= 0.90,
+            "val_ece_before": reference_ece(val_probabilities_before, val_labels),
+            "val_ece_after": reference_ece(val_probabilities_after, val_labels),
+            "val_nll_before": reference_nll(val_logits, val_labels),
+            "val_nll_after": reference_nll(
+                val_logits / reference_temperature, val_labels
+            ),
+        }
+
+        expected_fields = {
+            "model_name",
+            "temperature",
+            "threshold",
+            "val_acc_at_tau",
+            "val_coverage_at_tau",
+            "target_accuracy",
+            "target_met",
+            "val_ece_before",
+            "val_ece_after",
+            "val_nll_before",
+            "val_nll_after",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            checkpoints_dir = project_root / "artifacts" / "checkpoints"
+            metrics_dir = project_root / "artifacts" / "metrics"
+            checkpoints_dir.mkdir(parents=True)
+            metrics_dir.mkdir(parents=True)
+            self.assertFalse(
+                (project_root / "data" / "manifests" / "test_verified.csv").exists()
+            )
+
+            poisoned_test_logits = np.full_like(val_logits, np.nan)
+            poisoned_test_labels = np.full(len(val_labels), np.nan)
+            input_archives = (
+                (
+                    "knn_color",
+                    checkpoints_dir / "knn_color_outputs.npz",
+                ),
+                (
+                    "finetuned_resnet50",
+                    metrics_dir / "finetuned_logits.npz",
+                ),
+            )
+            for model_name, archive_path in input_archives:
+                np.savez_compressed(
+                    archive_path,
+                    val_logits=val_logits,
+                    val_labels=val_labels,
+                    test_logits=poisoned_test_logits,
+                    test_labels=poisoned_test_labels,
+                )
+
+                original_np_load = calibration.np.load
+
+                class ValidationOnlyArchive:
+                    def __init__(self, archive):
+                        self.archive = archive
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, exc_type, exc_value, traceback):
+                        self.archive.close()
+
+                    def __getitem__(self, key):
+                        if key.startswith("test_"):
+                            raise AssertionError("calibration touched test_*")
+                        return self.archive[key]
+
+                    def __getattr__(self, name):
+                        return getattr(self.archive, name)
+
+                    def get(self, key, default=None):
+                        if key.startswith("test_"):
+                            raise AssertionError("calibration touched test_*")
+                        return self.archive.get(key, default)
+
+                with patch.object(
+                    calibration.np,
+                    "load",
+                    side_effect=lambda *args, **kwargs: ValidationOnlyArchive(
+                        original_np_load(*args, **kwargs)
+                    ),
+                ):
+                    result = calibration.calibrate_validation_outputs(
+                        project_root,
+                        model_name=model_name,
+                        target_accuracy=0.90,
+                    )
+                artifact_path = checkpoints_dir / "calibration.json"
+                self.assertTrue(artifact_path.is_file())
+                with artifact_path.open(encoding="utf-8") as handle:
+                    artifact = json.load(handle)
+
+                self.assertEqual(set(artifact), expected_fields)
+                self.assertEqual(artifact["model_name"], model_name)
+                self.assertIsInstance(result, dict)
+                self.assertEqual(result["model_name"], model_name)
+                for field, expected_value in expected_metrics.items():
+                    with self.subTest(model_name=model_name, field=field):
+                        if field == "target_met":
+                            self.assertIs(artifact[field], expected_value)
+                            self.assertIs(result[field], expected_value)
+                        else:
+                            self.assertTrue(math.isclose(
+                                float(artifact[field]),
+                                float(expected_value),
+                                rel_tol=1e-9,
+                                abs_tol=1e-9,
+                            ))
+                            self.assertTrue(math.isclose(
+                                float(result[field]),
+                                float(expected_value),
+                                rel_tol=1e-9,
+                                abs_tol=1e-9,
+                            ))
+                self.assertFalse(
+                    (project_root / "data" / "manifests" / "test_verified.csv").exists()
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            checkpoints_dir = project_root / "artifacts" / "checkpoints"
+            metrics_dir = project_root / "artifacts" / "metrics"
+            checkpoints_dir.mkdir(parents=True)
+            metrics_dir.mkdir(parents=True)
+            auto_labels = np.repeat(np.arange(10, dtype=np.int64), 5)
+            error_counts = {
+                "knn_resnet50": 1,
+                "linear_probe_resnet50": 8,
+                "finetuned_resnet50": 14,
+            }
+            self.assertEqual(
+                {
+                    model_name: 1.0 - error_count / len(auto_labels)
+                    for model_name, error_count in error_counts.items()
+                },
+                {
+                    "knn_resnet50": 0.98,
+                    "linear_probe_resnet50": 0.84,
+                    "finetuned_resnet50": 0.72,
+                },
+            )
+            linear_probe_logits = None
+            linear_probe_expected = None
+            for candidate_name, error_count in error_counts.items():
+                predicted = auto_labels.copy()
+                for error_index in range(error_count):
+                    predicted[error_index] = (predicted[error_index] + 1) % 10
+                candidate_logits = np.full((len(auto_labels), 10), -10.0)
+                for row, (label, prediction) in enumerate(
+                    zip(auto_labels, predicted)
+                ):
+                    candidate_logits[row, prediction] = 4.0
+                    if prediction != label:
+                        candidate_logits[row, label] = 3.5
+
+                archive_path = (
+                    metrics_dir / "finetuned_logits.npz"
+                    if candidate_name == "finetuned_resnet50"
+                    else checkpoints_dir / f"{candidate_name}_outputs.npz"
+                )
+                np.savez_compressed(
+                    archive_path,
+                    val_logits=candidate_logits,
+                    val_labels=auto_labels,
+                    test_logits=np.full_like(candidate_logits, np.nan),
+                    test_labels=np.full(len(auto_labels), np.nan),
+                )
+                if candidate_name == "linear_probe_resnet50":
+                    linear_probe_logits = candidate_logits
+
+            self.assertIsNotNone(linear_probe_logits)
+            linear_temperature = float(
+                minimize_scalar(
+                    lambda candidate_temperature: reference_nll(
+                        linear_probe_logits / candidate_temperature, auto_labels
+                    ),
+                    bounds=(0.2, 5.0),
+                    method="bounded",
+                    options={"xatol": 1e-12},
+                ).x
+            )
+            linear_probabilities_before = softmax(linear_probe_logits)
+            linear_probabilities_after = softmax(
+                linear_probe_logits / linear_temperature
+            )
+            linear_tau, linear_accuracy, linear_coverage = reference_threshold(
+                linear_probabilities_after, auto_labels, target_accuracy=0.90
+            )
+            linear_probe_expected = {
+                "model_name": "linear_probe_resnet50",
+                "temperature": linear_temperature,
+                "threshold": linear_tau,
+                "val_acc_at_tau": linear_accuracy,
+                "val_coverage_at_tau": linear_coverage,
+                "target_accuracy": 0.90,
+                "target_met": linear_accuracy >= 0.90,
+                "val_ece_before": reference_ece(
+                    linear_probabilities_before, auto_labels
+                ),
+                "val_ece_after": reference_ece(
+                    linear_probabilities_after, auto_labels
+                ),
+                "val_nll_before": reference_nll(linear_probe_logits, auto_labels),
+                "val_nll_after": reference_nll(
+                    linear_probe_logits / linear_temperature, auto_labels
+                ),
+            }
+            auto_result = calibration.calibrate_validation_outputs(
+                project_root, model_name=None, target_accuracy=0.90
+            )
+            with (checkpoints_dir / "calibration.json").open(
+                encoding="utf-8"
+            ) as handle:
+                auto_artifact = json.load(handle)
+
+            self.assertEqual(auto_artifact["model_name"], "linear_probe_resnet50")
+            self.assertEqual(auto_result["model_name"], "linear_probe_resnet50")
+            self.assertNotEqual(auto_artifact["model_name"], "knn_resnet50")
+            for field, expected_value in linear_probe_expected.items():
+                with self.subTest(auto_calibration_field=field):
+                    if field in {"model_name", "target_met"}:
+                        self.assertEqual(auto_artifact[field], expected_value)
+                        self.assertEqual(auto_result[field], expected_value)
+                    else:
+                        self.assertTrue(
+                            math.isclose(
+                                float(auto_artifact[field]),
+                                float(expected_value),
+                                rel_tol=1e-9,
+                                abs_tol=1e-9,
+                            )
+                        )
+                        self.assertTrue(
+                            math.isclose(
+                                float(auto_result[field]),
+                                float(expected_value),
+                                rel_tol=1e-9,
+                                abs_tol=1e-9,
+                            )
+                        )
+
+    # Catches evaluation that does not honor saved outputs or validation model selection.
+    def _write_evaluation_project(self, project_root):
+        model_names = (
+            "knn_color",
+            "knn_resnet50",
+            "linear_probe_efficientnet_b0",
+            "linear_probe_resnet50",
+            "finetuned_resnet50",
+        )
+        labels = np.repeat(np.arange(10, dtype=np.int64), 2)
+        val_error_indices = {
+            "knn_color": {0, 1, 2, 3, 4, 5, 6, 7},
+            "knn_resnet50": {0, 1, 2, 3, 4, 5},
+            "linear_probe_efficientnet_b0": {0, 1, 2, 3},
+            "linear_probe_resnet50": {0, 1},
+            "finetuned_resnet50": set(),
+        }
+        test_error_indices = {
+            "knn_color": {0, 1, 4, 7, 10, 13, 17, 18},
+            "knn_resnet50": {0, 1, 4, 5, 7, 10, 13},
+            "linear_probe_efficientnet_b0": {0, 3, 6, 9},
+            "linear_probe_resnet50": {2, 3},
+            "finetuned_resnet50": {1, 4, 7, 10, 13, 16},
+        }
+        rank_three_indices = {1, 7, 13}
+
+        def predictions_for(error_indices):
+            predictions = labels.copy()
+            for index in error_indices:
+                predictions[index] = (labels[index] + 1) % 10
+            return predictions
+
+        def logits_for(y_true, y_pred):
+            logits = np.full((len(y_true), 10), -10.0, dtype=np.float64)
+            for row, (label, prediction) in enumerate(zip(y_true, y_pred)):
+                if prediction == label:
+                    logits[row, int(label)] = 4.0
+                    alternate = (int(label) + 1) % 10
+                    logits[row, alternate] = 2.0
+                elif row in rank_three_indices:
+                    filler = next(
+                        candidate
+                        for candidate in range(10)
+                        if candidate not in (int(prediction), int(label))
+                    )
+                    logits[row, int(prediction)] = 4.0
+                    logits[row, filler] = 3.5
+                    logits[row, int(label)] = 3.0
+                else:
+                    logits[row, int(prediction)] = 4.0
+                    logits[row, int(label)] = 3.5
+            return logits
+
+        def softmax(logits):
+            shifted = logits - np.max(logits, axis=1, keepdims=True)
+            exponentials = np.exp(shifted)
+            return exponentials / exponentials.sum(axis=1, keepdims=True)
+
+        predictions = {}
+        output_paths = {}
+        for model_name in model_names:
+            val_preds = predictions_for(val_error_indices[model_name])
+            test_preds = predictions_for(test_error_indices[model_name])
+            val_logits = logits_for(labels, val_preds)
+            test_logits = logits_for(labels, test_preds)
+            output_path = (
+                project_root / "artifacts" / "metrics" / "finetuned_logits.npz"
+                if model_name == "finetuned_resnet50"
+                else project_root
+                / "artifacts"
+                / "checkpoints"
+                / f"{model_name}_outputs.npz"
+            )
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                output_path,
+                val_logits=val_logits,
+                val_probs=softmax(val_logits),
+                val_labels=labels,
+                val_preds=val_preds,
+                val_paths=np.asarray(
+                    [f"data/images/val/val-{index:02d}.jpg" for index in range(len(labels))]
+                ),
+                test_logits=test_logits,
+                test_probs=softmax(test_logits),
+                test_labels=labels,
+                test_preds=test_preds,
+                test_paths=np.asarray(
+                    [
+                        f"data/images/test_verified/verified-{index:02d}.jpg"
+                        for index in range(len(labels))
+                    ]
+                ),
+            )
+            predictions[model_name] = {
+                "val_labels": labels.copy(),
+                "val_logits": val_logits,
+                "val_preds": val_preds,
+                "test_labels": labels.copy(),
+                "test_logits": test_logits,
+                "test_preds": test_preds,
+            }
+            output_paths[model_name] = output_path
+
+        checkpoints_dir = project_root / "artifacts" / "checkpoints"
+        checkpoints_dir.mkdir(parents=True, exist_ok=True)
+        (checkpoints_dir / "calibration.json").write_text(
+            json.dumps(
+                {
+                    "model_name": "finetuned_resnet50",
+                    "temperature": 1.5,
+                    "threshold": 0.5,
+                    "target_accuracy": 0.90,
+                    "target_met": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        manifests_dir = project_root / "data" / "manifests"
+        images_dir = project_root / "data" / "images" / "test_verified"
+        manifests_dir.mkdir(parents=True, exist_ok=True)
+        images_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = manifests_dir / "test_verified.csv"
+        image_paths = []
+        with manifest_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(
+                handle, fieldnames=["image_path", "label_idx", "label_slug"]
+            )
+            writer.writeheader()
+            for index, label in enumerate(labels):
+                image_path = images_dir / f"verified-{index:02d}.jpg"
+                color = (
+                    20 + index * 9,
+                    235 - index * 7,
+                    (31 * index + 17) % 256,
+                )
+                Image.new("RGB", (24, 24), color=color).save(
+                    image_path, format="JPEG"
+                )
+                image_paths.append(image_path.resolve())
+                writer.writerow(
+                    {
+                        "image_path": str(image_path.relative_to(project_root)),
+                        "label_idx": int(label),
+                        "label_slug": CLASSES[int(label)].slug,
+                    }
+                )
+
+        return {
+            "model_names": model_names,
+            "predictions": predictions,
+            "output_paths": output_paths,
+            "image_paths": image_paths,
+            "manifest_path": manifest_path,
+        }
+
+    def test_mcnemar_test_and_evaluate_metrics_summary_report(self):
+        from scipy.stats import binomtest
+
+        labels = np.zeros(21, dtype=np.int64)
+        proposed = np.zeros(21, dtype=np.int64)
+        baseline = np.zeros(21, dtype=np.int64)
+        proposed[:2] = 1  # Two proposed-only errors: n01.
+        baseline[2:13] = 1  # Eleven baseline-only errors: n10.
+        proposed[13:16] = 1
+        baseline[13:16] = 1  # Concordant errors do not enter the test.
+
+        exact_result = evaluate.compute_mcnemar_test(labels, proposed, baseline)
+        expected_p_value = binomtest(
+            2, 13, 0.5, alternative="two-sided"
+        ).pvalue
+        self.assertEqual(exact_result["n01"], 2)
+        self.assertEqual(exact_result["n10"], 11)
+        self.assertEqual(exact_result["discordant"], 13)
+        self.assertEqual(exact_result["p_value"], expected_p_value)
+
+        concordant_labels = np.asarray([0, 1, 2, 3], dtype=np.int64)
+        no_discordance = evaluate.compute_mcnemar_test(
+            concordant_labels, concordant_labels.copy(), concordant_labels.copy()
+        )
+        self.assertEqual(no_discordance["n01"], 0)
+        self.assertEqual(no_discordance["n10"], 0)
+        self.assertEqual(no_discordance["discordant"], 0)
+        self.assertEqual(no_discordance["p_value"], 1.0)
+
+        top_k_scores = np.asarray(
+            [[0.7, 0.2, 0.1], [0.6, 0.3, 0.1], [0.6, 0.3, 0.1]],
+            dtype=np.float64,
+        )
+        top_k_labels = np.asarray([0, 1, 2], dtype=np.int64)
+        self.assertEqual(
+            evaluate.compute_top_k_accuracy(top_k_scores, top_k_labels, k=1),
+            1.0 / 3.0,
+        )
+        self.assertEqual(evaluate.compute_top_k_accuracy(top_k_scores, top_k_labels, k=3), 1.0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            fixture = self._write_evaluation_project(project_root)
+            result = evaluate.run_evaluation(project_root)
+            summary_path = project_root / "artifacts" / "metrics" / "summary.json"
+            report_path = project_root / "artifacts" / "metrics" / "report_tables.md"
+            self.assertTrue(summary_path.is_file())
+            self.assertTrue(report_path.is_file())
+            with summary_path.open(encoding="utf-8") as handle:
+                summary = json.load(handle)
+            report = report_path.read_text(encoding="utf-8")
+
+            model_order = (
+                "knn_color",
+                "knn_resnet50",
+                "linear_probe_efficientnet_b0",
+                "linear_probe_resnet50",
+                "finetuned_resnet50",
+            )
+            self.assertEqual(summary["best_model_name"], "finetuned_resnet50")
+            self.assertEqual(summary["calibration"]["model_name"], "finetuned_resnet50")
+            self.assertEqual(summary["mcnemar_proposed_model"], "finetuned_resnet50")
+            self.assertEqual(set(summary["models"]), set(model_order))
+            self.assertIsInstance(result, dict)
+            self.assertEqual(result["best_model_name"], "finetuned_resnet50")
+
+            def reference_top_k(scores, y_true, k):
+                top_indices = np.argsort(scores, axis=1)[:, -k:]
+                return float(
+                    np.mean(
+                        [label in row for label, row in zip(y_true, top_indices)]
+                    )
+                )
+
+            def reference_class_f1(y_true, y_pred, class_idx):
+                true_positive = int(
+                    np.count_nonzero((y_true == class_idx) & (y_pred == class_idx))
+                )
+                false_positive = int(
+                    np.count_nonzero((y_true != class_idx) & (y_pred == class_idx))
+                )
+                false_negative = int(
+                    np.count_nonzero((y_true == class_idx) & (y_pred != class_idx))
+                )
+                denominator = 2 * true_positive + false_positive + false_negative
+                return (2.0 * true_positive / denominator) if denominator else 0.0
+
+            expected_metrics = {}
+            for model_name in model_order:
+                model_fixture = fixture["predictions"][model_name]
+                val_labels = model_fixture["val_labels"]
+                test_labels = model_fixture["test_labels"]
+                val_preds = model_fixture["val_preds"]
+                test_preds = model_fixture["test_preds"]
+                val_logits = model_fixture["val_logits"]
+                test_logits = model_fixture["test_logits"]
+                val_per_class = {
+                    insect_class.slug: reference_class_f1(
+                        val_labels, val_preds, insect_class.idx
+                    )
+                    for insect_class in CLASSES
+                }
+                test_per_class = {
+                    insect_class.slug: reference_class_f1(
+                        test_labels, test_preds, insect_class.idx
+                    )
+                    for insect_class in CLASSES
+                }
+                expected = {
+                    "val_top1_acc": float(np.mean(val_preds == val_labels)),
+                    "val_top3_acc": reference_top_k(val_logits, val_labels, 3),
+                    "val_macro_f1": float(np.mean(list(val_per_class.values()))),
+                    "test_top1_acc": float(np.mean(test_preds == test_labels)),
+                    "test_top3_acc": reference_top_k(test_logits, test_labels, 3),
+                    "test_macro_f1": float(np.mean(list(test_per_class.values()))),
+                    "test_per_class_f1": test_per_class,
+                }
+                expected_metrics[model_name] = expected
+                actual = summary["models"][model_name]
+                for metric in (
+                    "val_top1_acc",
+                    "val_top3_acc",
+                    "val_macro_f1",
+                    "test_top1_acc",
+                    "test_top3_acc",
+                    "test_macro_f1",
+                ):
+                    with self.subTest(model=model_name, metric=metric):
+                        self.assertTrue(
+                            math.isclose(
+                                actual[metric], expected[metric], abs_tol=1e-12
+                            )
+                        )
+                self.assertEqual(actual["test_per_class_f1"], test_per_class)
+
+            self.assertGreater(
+                summary["models"]["finetuned_resnet50"]["test_top3_acc"],
+                summary["models"]["finetuned_resnet50"]["test_top1_acc"],
+            )
+            self.assertGreater(
+                summary["models"]["linear_probe_resnet50"]["test_top1_acc"],
+                summary["models"]["finetuned_resnet50"]["test_top1_acc"],
+            )
+
+            calibration_summary = summary["calibration"]
+            temperature = float(calibration_summary["temperature"])
+            threshold = float(calibration_summary["threshold"])
+            calibrated_output = fixture["predictions"]["finetuned_resnet50"]
+
+            def softmax(logits):
+                shifted = logits - np.max(logits, axis=1, keepdims=True)
+                exponentials = np.exp(shifted)
+                return exponentials / exponentials.sum(axis=1, keepdims=True)
+
+            def reference_nll(logits, y_true):
+                maxima = np.max(logits, axis=1)
+                log_normalizers = maxima + np.log(
+                    np.exp(logits - maxima[:, None]).sum(axis=1)
+                )
+                return float(
+                    np.mean(log_normalizers - logits[np.arange(len(y_true)), y_true])
+                )
+
+            def reference_ece(scores, y_true):
+                confidence = np.max(scores, axis=1)
+                prediction = np.argmax(scores, axis=1)
+                expected_error = 0.0
+                for bin_index in range(10):
+                    in_bin = (confidence > bin_index / 10.0) & (
+                        confidence <= (bin_index + 1) / 10.0
+                    )
+                    if bin_index == 9:
+                        in_bin |= confidence == 1.0
+                    if np.any(in_bin):
+                        expected_error += float(np.mean(in_bin)) * abs(
+                            float(np.mean(prediction[in_bin] == y_true[in_bin]))
+                            - float(np.mean(confidence[in_bin]))
+                        )
+                return expected_error
+
+            calibrated_metrics = {}
+            for split in ("val", "test"):
+                split_labels = calibrated_output[f"{split}_labels"]
+                split_logits = calibrated_output[f"{split}_logits"]
+                before = softmax(split_logits)
+                after = softmax(split_logits / temperature)
+                confidence = np.max(after, axis=1)
+                accepted = confidence >= threshold
+                predictions = np.argmax(after, axis=1)
+                calibrated_metrics[f"{split}_acc_at_tau"] = float(
+                    np.mean(predictions[accepted] == split_labels[accepted])
+                )
+                calibrated_metrics[f"{split}_coverage_at_tau"] = float(
+                    np.mean(accepted)
+                )
+                calibrated_metrics[f"{split}_ece_before"] = reference_ece(
+                    before, split_labels
+                )
+                calibrated_metrics[f"{split}_ece_after"] = reference_ece(
+                    after, split_labels
+                )
+                calibrated_metrics[f"{split}_nll_before"] = reference_nll(
+                    split_logits, split_labels
+                )
+                calibrated_metrics[f"{split}_nll_after"] = reference_nll(
+                    split_logits / temperature, split_labels
+                )
+
+            calibrated_summary = summary["calibrated_best_model"]
+            self.assertEqual(calibrated_summary["model_name"], "finetuned_resnet50")
+            self.assertEqual(calibrated_summary["temperature"], temperature)
+            self.assertEqual(calibrated_summary["threshold"], threshold)
+            for metric, expected_value in calibrated_metrics.items():
+                with self.subTest(calibrated_metric=metric):
+                    self.assertTrue(
+                        math.isclose(
+                            calibrated_summary[metric],
+                            expected_value,
+                            rel_tol=1e-10,
+                            abs_tol=1e-10,
+                        )
+                    )
+
+            expected_mcnemar = {}
+            for comparison_key, baseline_name in (
+                ("vs_knn_resnet50", "knn_resnet50"),
+                ("vs_knn_color", "knn_color"),
+            ):
+                best_preds = calibrated_output["test_preds"]
+                baseline_preds = fixture["predictions"][baseline_name]["test_preds"]
+                y_true = calibrated_output["test_labels"]
+                n01 = int(
+                    np.count_nonzero((best_preds != y_true) & (baseline_preds == y_true))
+                )
+                n10 = int(
+                    np.count_nonzero((best_preds == y_true) & (baseline_preds != y_true))
+                )
+                expected = {
+                    "n01": n01,
+                    "n10": n10,
+                    "discordant": n01 + n10,
+                    "p_value": binomtest(
+                        min(n01, n10), n=n01 + n10, p=0.5, alternative="two-sided"
+                    ).pvalue
+                    if n01 + n10
+                    else 1.0,
+                }
+                expected_mcnemar[comparison_key] = expected
+                self.assertEqual(summary["mcnemar_tests"][comparison_key], expected)
+
+            self.assertEqual(expected_mcnemar["vs_knn_resnet50"]["n01"], 1)
+            self.assertEqual(expected_mcnemar["vs_knn_resnet50"]["n10"], 2)
+            self.assertEqual(expected_mcnemar["vs_knn_color"]["n01"], 1)
+            self.assertEqual(expected_mcnemar["vs_knn_color"]["n10"], 3)
+
+            self.assertEqual(set(summary["mcnemar_tests"]), set(expected_mcnemar))
+            for model_name in model_order:
+                self.assertIn(model_name, report)
+            report_lower = report.casefold()
+            for report_section in ("calibrat", "per-class", "mcnemar"):
+                self.assertIn(report_section, report_lower)
+            self.assertGreater(report.count("|"), 20)
+            for insect_class in CLASSES:
+                self.assertIn(insect_class.slug, report)
+            for metric_value in (
+                expected_metrics["finetuned_resnet50"]["test_top1_acc"],
+                expected_metrics["finetuned_resnet50"]["test_top3_acc"],
+                expected_metrics["finetuned_resnet50"]["test_macro_f1"],
+            ):
+                formats = (
+                    f"{metric_value:.4f}",
+                    f"{metric_value:.3f}",
+                    f"{metric_value:.2%}",
+                    f"{metric_value:.1%}",
+                )
+                self.assertTrue(any(value in report for value in formats), formats)
+            for expected in expected_mcnemar.values():
+                p_value = expected["p_value"]
+                self.assertTrue(
+                    any(
+                        value in report
+                        for value in (
+                            f"{p_value:.4f}",
+                            f"{p_value:.3f}",
+                            f"{p_value:.3e}",
+                        )
+                    )
+                )
+
+            self.assertEqual(
+                set(summary["figures"]),
+                {
+                    "model_comparison.png",
+                    "confusion_matrix.png",
+                    "accuracy_coverage.png",
+                    "sample_predictions.png",
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            fixture = self._write_evaluation_project(project_root)
+            linear_probe_path = fixture["output_paths"]["linear_probe_resnet50"]
+            with np.load(linear_probe_path) as archive:
+                swapped = {key: archive[key].copy() for key in archive.files}
+            for key in ("test_paths", "test_logits", "test_probs", "test_preds"):
+                swapped[key][[0, 1]] = swapped[key][[1, 0]]
+            np.savez_compressed(linear_probe_path, **swapped)
+            with self.assertRaises(ValueError):
+                evaluate.run_evaluation(project_root)
+
+        for invalid_calibration in (
+            {"temperature": 0.1, "threshold": 0.5},
+            {"temperature": 5.5, "threshold": 0.5},
+            {"temperature": 1.5, "threshold": -0.01},
+            {"temperature": 1.5, "threshold": 0.995},
+        ):
+            with self.subTest(invalid_calibration=invalid_calibration):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    project_root = Path(temp_dir)
+                    self._write_evaluation_project(project_root)
+                    calibration_path = (
+                        project_root / "artifacts" / "checkpoints" / "calibration.json"
+                    )
+                    calibration_payload = {
+                        "model_name": "finetuned_resnet50",
+                        "temperature": invalid_calibration["temperature"],
+                        "threshold": invalid_calibration["threshold"],
+                        "target_accuracy": 0.90,
+                        "target_met": True,
+                    }
+                    calibration_path.write_text(
+                        json.dumps(calibration_payload), encoding="utf-8"
+                    )
+                    with self.assertRaises(ValueError):
+                        evaluate.run_evaluation(project_root)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            fixture = self._write_evaluation_project(project_root)
+            calibration_path = (
+                project_root / "artifacts" / "checkpoints" / "calibration.json"
+            )
+            calibration_path.write_text(
+                json.dumps(
+                    {
+                        "model_name": "knn_resnet50",
+                        "temperature": 1.5,
+                        "threshold": 0.5,
+                        "target_accuracy": 0.90,
+                        "target_met": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            evaluate.run_evaluation(project_root)
+            with (project_root / "artifacts" / "metrics" / "summary.json").open(
+                encoding="utf-8"
+            ) as handle:
+                summary = json.load(handle)
+
+            self.assertEqual(summary["best_model_name"], "knn_resnet50")
+            self.assertEqual(summary["mcnemar_proposed_model"], "finetuned_resnet50")
+            self.assertEqual(
+                set(summary["mcnemar_tests"]),
+                {"vs_knn_resnet50", "vs_knn_color"},
+            )
+            proposed_predictions = fixture["predictions"]["finetuned_resnet50"][
+                "test_preds"
+            ]
+            baseline_predictions = fixture["predictions"]["knn_resnet50"][
+                "test_preds"
+            ]
+            test_labels = fixture["predictions"]["finetuned_resnet50"]["test_labels"]
+            expected_comparison = evaluate.compute_mcnemar_test(
+                test_labels, proposed_predictions, baseline_predictions
+            )
+            self.assertEqual(
+                summary["mcnemar_tests"]["vs_knn_resnet50"]["n01"],
+                expected_comparison["n01"],
+            )
+            self.assertEqual(
+                summary["mcnemar_tests"]["vs_knn_resnet50"]["n10"],
+                expected_comparison["n10"],
+            )
+            self.assertGreater(expected_comparison["discordant"], 0)
+
+    # Catches missing, empty, reused, low-resolution, or invalid evaluation figures.
+    def test_evaluate_generates_four_nonempty_figures(self):
+        from unittest.mock import patch
+
+        figure_names = (
+            "model_comparison.png",
+            "confusion_matrix.png",
+            "accuracy_coverage.png",
+            "sample_predictions.png",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            fixture = self._write_evaluation_project(project_root)
+            finetuned_predictions = fixture["predictions"]["finetuned_resnet50"][
+                "test_preds"
+            ]
+            true_labels = fixture["predictions"]["finetuned_resnet50"]["test_labels"]
+            self.assertTrue(np.any(finetuned_predictions == true_labels))
+            self.assertTrue(np.any(finetuned_predictions != true_labels))
+
+            original_open = Image.open
+            opened_image_paths = set()
+            rendered_samples = []
+            source_rgb_by_path = {}
+            for image_path in fixture["image_paths"]:
+                with original_open(image_path) as source_image:
+                    source_rgb_by_path[image_path] = np.asarray(
+                        source_image.convert("RGB")
+                    ).copy()
+
+            def capture_rendered_samples(ax, *args, **kwargs):
+                image_argument = args[0] if args else kwargs.get("X")
+                rendered_samples.append(np.asarray(image_argument).copy())
+                return original_imshow(ax, *args, **kwargs)
+
+            from matplotlib.axes import Axes
+
+            original_imshow = Axes.imshow
+
+            def track_image_open(image_file, *args, **kwargs):
+                if isinstance(image_file, (str, Path)):
+                    opened_image_paths.add(Path(image_file).resolve())
+                return original_open(image_file, *args, **kwargs)
+
+            with (
+                patch.object(Image, "open", new=track_image_open),
+                patch.object(Axes, "imshow", new=capture_rendered_samples),
+            ):
+                evaluate.run_evaluation(project_root)
+
+            verified_paths = set(fixture["image_paths"])
+            self.assertGreaterEqual(len(opened_image_paths & verified_paths), 2)
+            self.assertGreaterEqual(len(rendered_samples), 2)
+            self.assertLessEqual(opened_image_paths, verified_paths)
+            rendered_path_arrays = []
+            for rendered_array in rendered_samples:
+                for image_path, source_rgb in source_rgb_by_path.items():
+                    if np.array_equal(rendered_array, source_rgb):
+                        rendered_path_arrays.append((image_path, rendered_array))
+            self.assertGreaterEqual(
+                len({image_path for image_path, _ in rendered_path_arrays}), 2,
+                "Sample panels must plot RGB arrays from distinct verified images",
+            )
+            self.assertTrue(
+                all(
+                    np.array_equal(array, source_rgb_by_path[image_path])
+                    for image_path, array in rendered_path_arrays
+                ),
+                "Sample panel arrays must match the exact RGB pixels from each image",
+            )
+            rendered_correctness = fixture["predictions"]["finetuned_resnet50"][
+                "test_preds"
+            ] == fixture["predictions"]["finetuned_resnet50"]["test_labels"]
+            rendered_indices = {
+                fixture["image_paths"].index(image_path)
+                for image_path, _ in rendered_path_arrays
+            }
+            self.assertTrue(
+                any(rendered_correctness[index] for index in rendered_indices),
+                "At least one correctly classified sample must be plotted",
+            )
+            self.assertTrue(
+                any(not rendered_correctness[index] for index in rendered_indices),
+                "At least one misclassified sample must be plotted",
+            )
+
+            figures_dir = project_root / "artifacts" / "figures"
+            figure_bytes = []
+            for figure_name in figure_names:
+                figure_path = figures_dir / figure_name
+                with self.subTest(figure=figure_name):
+                    self.assertTrue(figure_path.is_file())
+                    self.assertGreater(figure_path.stat().st_size, 0)
+                    figure_bytes.append(figure_path.read_bytes())
+                    with Image.open(figure_path) as image:
+                        self.assertEqual(image.format, "PNG")
+                        dpi = image.info.get("dpi")
+                        self.assertIsNotNone(dpi)
+                        self.assertLessEqual(abs(dpi[0] - 300), 2)
+                        self.assertLessEqual(abs(dpi[1] - 300), 2)
+                        rgb_pixels = np.asarray(image.convert("RGB"))
+                        self.assertGreater(float(rgb_pixels.std()), 5.0)
+
+            self.assertEqual(
+                len(set(figure_bytes)),
+                len(figure_names),
+                "Each evaluation figure must be distinct, not a copied placeholder",
             )

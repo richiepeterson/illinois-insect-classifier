@@ -47,6 +47,16 @@ def _configure_torch_threads() -> None:
         pass
 
 
+def _canonicalize_manifest_path(raw_path: str | Path, project_root: Path) -> str:
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        try:
+            return candidate.resolve().relative_to(project_root.resolve()).as_posix()
+        except ValueError:
+            return candidate.as_posix()
+    return candidate.as_posix()
+
+
 class _LabeledImageDataset(Dataset):
     def __init__(
         self,
@@ -281,11 +291,16 @@ def train_finetune(
         raise FileNotFoundError(f"Test manifest not found: {test_manifest}")
 
     train_paths, train_labels, _ = load_manifest(train_manifest, project_root=root)
-    val_paths, val_labels, _ = load_manifest(val_manifest, project_root=root)
+    val_paths, val_labels, val_manifest_paths = load_manifest(
+        val_manifest, project_root=root
+    )
     test_paths: list[Path] | None = None
     test_labels: np.ndarray | None = None
+    test_manifest_paths: Sequence[str] | None = None
     if include_test:
-        test_paths, test_labels, _ = load_manifest(test_manifest, project_root=root)
+        test_paths, test_labels, test_manifest_paths = load_manifest(
+            test_manifest, project_root=root
+        )
 
     _configure_torch_threads()
     torch.manual_seed(seed)
@@ -425,31 +440,26 @@ def train_finetune(
     val_probs = _softmax_np(val_logits)
     val_preds = np.argmax(val_logits, axis=1).astype(np.int64, copy=False)
 
-    checkpoint_payload = {
-        "model_state_dict": best_state_dict,
-        "best_epoch": best_epoch,
-        "best_val_macro_f1": best_val_macro_f1,
-        "best_val_top1_acc": best_val_top1_acc,
-        "use_tta": use_tta,
-        "num_classes": NUM_CLASSES,
-        "pretrained": pretrained,
-    }
-    checkpoint_path = (
-        root / "artifacts" / "checkpoints" / "resnet50_finetuned.pt"
-    )
-    _save_torch_atomic(checkpoint_path, checkpoint_payload)
-
     logits_payload: dict[str, np.ndarray] = {
         "val_logits": val_logits,
         "val_probs": val_probs,
         "val_labels": val_eval_labels,
         "val_preds": val_preds,
+        "val_paths": np.asarray(
+            [_canonicalize_manifest_path(p, root) for p in val_manifest_paths],
+            dtype=str,
+        ),
         "use_tta": np.asarray(use_tta, dtype=bool),
     }
 
     test_top1_acc: float | None = None
     test_macro_f1: float | None = None
-    if include_test and test_paths is not None and test_labels is not None:
+    if (
+        include_test
+        and test_paths is not None
+        and test_labels is not None
+        and test_manifest_paths is not None
+    ):
         test_dataset = _LabeledImageDataset(
             test_paths, test_labels, get_eval_transforms()
         )
@@ -467,12 +477,30 @@ def train_finetune(
         logits_payload["test_probs"] = test_probs
         logits_payload["test_labels"] = test_eval_labels
         logits_payload["test_preds"] = test_preds
+        logits_payload["test_paths"] = np.asarray(
+            [_canonicalize_manifest_path(p, root) for p in test_manifest_paths],
+            dtype=str,
+        )
         test_top1_acc = float(accuracy_score(test_eval_labels, test_preds))
         test_macro_f1 = float(
             f1_score(
                 test_eval_labels, test_preds, average="macro", zero_division=0
             )
         )
+
+    checkpoint_payload = {
+        "model_state_dict": best_state_dict,
+        "best_epoch": best_epoch,
+        "best_val_macro_f1": best_val_macro_f1,
+        "best_val_top1_acc": best_val_top1_acc,
+        "use_tta": use_tta,
+        "num_classes": NUM_CLASSES,
+        "pretrained": pretrained,
+    }
+    checkpoint_path = (
+        root / "artifacts" / "checkpoints" / "resnet50_finetuned.pt"
+    )
+    _save_torch_atomic(checkpoint_path, checkpoint_payload)
 
     logits_path = root / "artifacts" / "metrics" / "finetuned_logits.npz"
     _save_npz_atomic(logits_path, **logits_payload)
@@ -526,11 +554,16 @@ def evaluate_finetuned_checkpoint(
     if include_test and not test_manifest.is_file():
         raise FileNotFoundError(f"Test manifest not found: {test_manifest}")
 
-    val_paths, val_labels, _ = load_manifest(val_manifest, project_root=root)
+    val_paths, val_labels, val_manifest_paths = load_manifest(
+        val_manifest, project_root=root
+    )
     test_paths: list[Path] | None = None
     test_labels: np.ndarray | None = None
+    test_manifest_paths: Sequence[str] | None = None
     if include_test:
-        test_paths, test_labels, _ = load_manifest(test_manifest, project_root=root)
+        test_paths, test_labels, test_manifest_paths = load_manifest(
+            test_manifest, project_root=root
+        )
 
     _configure_torch_threads()
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
@@ -562,12 +595,21 @@ def evaluate_finetuned_checkpoint(
         "val_probs": val_probs,
         "val_labels": val_eval_labels,
         "val_preds": val_preds,
+        "val_paths": np.asarray(
+            [_canonicalize_manifest_path(p, root) for p in val_manifest_paths],
+            dtype=str,
+        ),
         "use_tta": np.asarray(use_tta, dtype=bool),
     }
 
     test_top1_acc: float | None = None
     test_macro_f1: float | None = None
-    if include_test and test_paths is not None and test_labels is not None:
+    if (
+        include_test
+        and test_paths is not None
+        and test_labels is not None
+        and test_manifest_paths is not None
+    ):
         test_dataset = _LabeledImageDataset(
             test_paths, test_labels, eval_transforms
         )
@@ -585,6 +627,10 @@ def evaluate_finetuned_checkpoint(
         logits_payload["test_probs"] = test_probs
         logits_payload["test_labels"] = test_eval_labels
         logits_payload["test_preds"] = test_preds
+        logits_payload["test_paths"] = np.asarray(
+            [_canonicalize_manifest_path(p, root) for p in test_manifest_paths],
+            dtype=str,
+        )
         test_top1_acc = float(accuracy_score(test_eval_labels, test_preds))
         test_macro_f1 = float(
             f1_score(

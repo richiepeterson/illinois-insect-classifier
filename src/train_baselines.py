@@ -36,6 +36,16 @@ REQUIRED_BACKBONES: tuple[str, ...] = ("color", "resnet50", "efficientnet_b0")
 ABSENT_CLASS_LOGIT: float = -1e9
 
 
+def _canonicalize_manifest_path(raw_path: str | Path, project_root: Path) -> str:
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        try:
+            return candidate.resolve().relative_to(project_root.resolve()).as_posix()
+        except ValueError:
+            return candidate.as_posix()
+    return candidate.as_posix()
+
+
 def l2_normalize(x: np.ndarray) -> np.ndarray:
     arr = np.asarray(x)
     if not np.issubdtype(arr.dtype, np.floating):
@@ -294,10 +304,10 @@ def sweep_linear_probe(
     }
 
 
-def _load_embedding_cache(
-    embeddings_dir: Path, backbone: str, split: str
-) -> tuple[np.ndarray, np.ndarray]:
-    cache_path = embeddings_dir / f"{backbone}_{split}.npz"
+def _load_embedding_cache_with_paths(
+    cache_path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    cache_path = Path(cache_path)
     if not cache_path.is_file():
         raise FileNotFoundError(f"Missing required embedding cache: {cache_path}")
 
@@ -313,8 +323,13 @@ def _load_embedding_cache(
                     raise ValueError(
                         f"Invalid embedding cache {cache_path}: expected keys 'embeddings' and 'labels'"
                     )
+                if "paths" not in data.files:
+                    raise ValueError(
+                        f"Invalid embedding cache {cache_path}: missing required key 'paths'"
+                    )
                 raw_embeddings = np.asarray(data["embeddings"])
                 raw_labels = np.asarray(data["labels"])
+                raw_paths = np.asarray(data["paths"])
             finally:
                 close = getattr(data, "close", None)
                 if callable(close):
@@ -375,6 +390,38 @@ def _load_embedding_cache(
         )
     labels = raw_labels.astype(np.int64, copy=False)
 
+    if not np.issubdtype(raw_paths.dtype, np.str_):
+        raise ValueError(
+            f"Invalid embedding cache {cache_path}: paths must have string dtype, got {raw_paths.dtype}"
+        )
+    if raw_paths.ndim != 1 or raw_paths.shape[0] != embeddings.shape[0]:
+        raise ValueError(
+            f"Invalid embedding cache {cache_path}: paths must be 1D with length {embeddings.shape[0]}, got shape {raw_paths.shape}"
+        )
+    path_strings = [str(p) for p in raw_paths]
+    if any(not p.strip() for p in path_strings):
+        raise ValueError(
+            f"Invalid embedding cache {cache_path}: paths must contain non-empty strings"
+        )
+    paths = np.asarray(path_strings, dtype=str)
+
+    return embeddings, labels, paths
+
+
+def _load_embedding_cache(
+    embeddings_dir: Path,
+    backbone: str | None = None,
+    split: str | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if backbone is None and split is None:
+        cache_path = Path(embeddings_dir)
+    elif backbone is not None and split is not None:
+        cache_path = Path(embeddings_dir) / f"{backbone}_{split}.npz"
+    else:
+        raise TypeError(
+            "_load_embedding_cache requires either (cache_path) or (embeddings_dir, backbone, split)"
+        )
+    embeddings, labels, _ = _load_embedding_cache_with_paths(cache_path)
     return embeddings, labels
 
 
@@ -465,30 +512,29 @@ def run_baseline_training(
     if include_test:
         splits_to_load.append("test")
 
-    caches: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
+    caches: dict[tuple[str, str], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     for backbone in REQUIRED_BACKBONES:
         for split in splits_to_load:
-            caches[(backbone, split)] = _load_embedding_cache(
-                embeddings_dir, backbone, split
-            )
+            cache_path = embeddings_dir / f"{backbone}_{split}.npz"
+            caches[(backbone, split)] = _load_embedding_cache_with_paths(cache_path)
 
     bundles = [
         sweep_knn_color(
-            *caches[("color", "train")],
-            *caches[("color", "val")],
+            *caches[("color", "train")][:2],
+            *caches[("color", "val")][:2],
         ),
         sweep_knn_cosine(
-            *caches[("resnet50", "train")],
-            *caches[("resnet50", "val")],
+            *caches[("resnet50", "train")][:2],
+            *caches[("resnet50", "val")][:2],
         ),
         sweep_linear_probe(
-            *caches[("resnet50", "train")],
-            *caches[("resnet50", "val")],
+            *caches[("resnet50", "train")][:2],
+            *caches[("resnet50", "val")][:2],
             backbone_name="resnet50",
         ),
         sweep_linear_probe(
-            *caches[("efficientnet_b0", "train")],
-            *caches[("efficientnet_b0", "val")],
+            *caches[("efficientnet_b0", "train")][:2],
+            *caches[("efficientnet_b0", "val")][:2],
             backbone_name="efficientnet_b0",
         ),
     ]
@@ -518,7 +564,7 @@ def run_baseline_training(
         checkpoint_path = checkpoints_dir / f"{model_name}.joblib"
         _atomic_joblib_dump(checkpoint_path, persisted_bundle)
 
-        x_val, y_val = caches[(backbone, "val")]
+        x_val, y_val, val_paths = caches[(backbone, "val")]
         x_val_proc = _preprocess_features(
             x_val, bundle["scaler"], bundle["normalize"]
         )
@@ -534,12 +580,16 @@ def run_baseline_training(
             "val_probs": val_probs,
             "val_labels": y_val,
             "val_preds": val_preds,
+            "val_paths": np.asarray(
+                [_canonicalize_manifest_path(p, root) for p in val_paths],
+                dtype=str,
+            ),
             "y_true": y_val,
             "y_pred": val_preds,
         }
 
         if include_test:
-            x_test, y_test = caches[(backbone, "test")]
+            x_test, y_test, test_paths = caches[(backbone, "test")]
             x_test_proc = _preprocess_features(
                 x_test, bundle["scaler"], bundle["normalize"]
             )
@@ -553,6 +603,10 @@ def run_baseline_training(
             outputs_payload["test_probs"] = test_probs
             outputs_payload["test_labels"] = y_test
             outputs_payload["test_preds"] = test_preds
+            outputs_payload["test_paths"] = np.asarray(
+                [_canonicalize_manifest_path(p, root) for p in test_paths],
+                dtype=str,
+            )
 
         outputs_path = checkpoints_dir / f"{model_name}_outputs.npz"
         _atomic_savez_compressed(outputs_path, **outputs_payload)
