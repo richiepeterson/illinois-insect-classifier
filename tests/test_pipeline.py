@@ -1,16 +1,23 @@
 import unittest
 
 import csv
+from datetime import datetime
+import http.client
+import json
 import math
 from io import BytesIO
 from pathlib import Path
 import tempfile
+import threading
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from PIL import Image
 
 import src.data_inat as data_inat
 import src.data_test as data_test
+import src.verify_ui as verify_ui
 from src.data_inat import (
     MANIFEST_COLUMNS,
     observer_grouped_split,
@@ -1945,3 +1952,692 @@ class TestWikimediaAndDhash(unittest.TestCase):
                 {row["title"] for row in paginated_rows},
                 {"File:Primary page one.jpg", "File:Second subcategory candidate.jpg"},
             )
+
+
+class TestVerifyUI(unittest.TestCase):
+    def test_verification_state_approve_relabel_reject_undo_and_resume(self):
+        def jpeg_bytes(color):
+            buffer = BytesIO()
+            Image.new("RGB", (32, 32), color=color).save(buffer, format="JPEG")
+            return buffer.getvalue()
+
+        candidate_columns = [
+            "image_path",
+            "label_idx",
+            "label_slug",
+            "source",
+            "source_url",
+            "title",
+            "description",
+            "categories",
+            "license",
+            "attribution",
+            "dhash",
+        ]
+        expected_verified_columns = [
+            "image_path",
+            "label_idx",
+            "label_slug",
+            "source",
+            "source_url",
+            "license",
+            "attribution",
+            "verified_at",
+        ]
+        expected_rejected_columns = ["image_path", "reason", "rejected_at"]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifest_dir = project_root / "data" / "manifests"
+            image_root = project_root / "data" / "images" / "test_candidates"
+            manifest_dir.mkdir(parents=True)
+
+            candidates = []
+            for index, insect_class in enumerate(CLASSES[:3]):
+                image_path = (
+                    image_root / insect_class.slug / f"candidate-{index}.jpg"
+                )
+                image_path.parent.mkdir(parents=True, exist_ok=True)
+                image_path.write_bytes(
+                    jpeg_bytes((40 + index * 50, 90 + index * 30, 140))
+                )
+                candidates.append(
+                    {
+                        "image_path": str(image_path.relative_to(project_root)),
+                        "label_idx": str(insect_class.idx),
+                        "label_slug": insect_class.slug,
+                        "source": "personal" if index == 0 else "wikimedia",
+                        "source_url": f"https://example.test/source-{index}",
+                        "title": f"Candidate {index}",
+                        "description": f"Description {index}",
+                        "categories": f"Category {index}",
+                        "license": "CC BY-SA 4.0",
+                        "attribution": f"Author {index}",
+                        "dhash": f"{index:016x}",
+                    }
+                )
+
+            candidates_path = manifest_dir / "test_candidates.csv"
+            with candidates_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=candidate_columns)
+                writer.writeheader()
+                writer.writerows(candidates)
+
+            state = verify_ui.VerificationState(project_root)
+            initial_status = state.get_status()
+            self.assertEqual(initial_status["total_candidates"], 3)
+            self.assertEqual(initial_status["reviewed_count"], 0)
+            self.assertEqual(initial_status["remaining_count"], 3)
+            self.assertEqual(initial_status["total_approved"], 0)
+            self.assertEqual(
+                initial_status["approved_counts"],
+                {insect_class.slug: 0 for insect_class in CLASSES},
+            )
+            current = initial_status["current"]
+            self.assertIsNotNone(current)
+            for field in (
+                "image_path",
+                "label_idx",
+                "label_slug",
+                "display_name",
+                "title",
+                "description",
+                "categories",
+                "source",
+                "license",
+                "attribution",
+                "image_url",
+            ):
+                with self.subTest(current_field=field):
+                    self.assertIn(field, current)
+            self.assertEqual(current["image_path"], candidates[0]["image_path"])
+            self.assertEqual(current["label_idx"], CLASSES[0].idx)
+            self.assertEqual(current["label_slug"], CLASSES[0].slug)
+            self.assertEqual(current["display_name"], CLASSES[0].display_name)
+
+            state.record_decision("approve")
+            verified_path = manifest_dir / "test_verified.csv"
+
+            def read_rows(path, expected_columns):
+                with path.open(newline="", encoding="utf-8") as handle:
+                    reader = csv.DictReader(handle)
+                    self.assertEqual(reader.fieldnames, expected_columns)
+                    return list(reader)
+
+            verified_rows = read_rows(verified_path, expected_verified_columns)
+            self.assertEqual(len(verified_rows), 1)
+            self.assertEqual(verified_rows[0]["image_path"], candidates[0]["image_path"])
+            self.assertEqual(verified_rows[0]["label_idx"], str(CLASSES[0].idx))
+            self.assertEqual(verified_rows[0]["label_slug"], CLASSES[0].slug)
+            for field in ("source", "source_url", "license", "attribution"):
+                self.assertEqual(verified_rows[0][field], candidates[0][field])
+            self.assertTrue(verified_rows[0]["verified_at"])
+            datetime.fromisoformat(verified_rows[0]["verified_at"])
+
+            relabeled_status = state.get_status()
+            self.assertEqual(
+                relabeled_status["current"]["image_path"], candidates[1]["image_path"]
+            )
+            state.record_decision("approve", label_idx=3)
+            verified_rows = read_rows(verified_path, expected_verified_columns)
+            self.assertEqual(len(verified_rows), 2)
+            self.assertEqual(verified_rows[1]["image_path"], candidates[1]["image_path"])
+            self.assertEqual(verified_rows[1]["label_idx"], "3")
+            self.assertEqual(verified_rows[1]["label_slug"], CLASSES[3].slug)
+            for field in ("source", "source_url", "license", "attribution"):
+                self.assertEqual(verified_rows[1][field], candidates[1][field])
+            approved_status = state.get_status()
+            self.assertEqual(
+                approved_status["approved_counts"][CLASSES[3].slug], 1
+            )
+            self.assertEqual(
+                approved_status["approved_counts"][CLASSES[1].slug], 0
+            )
+
+            current = state.get_status()["current"]
+            self.assertEqual(current["image_path"], candidates[2]["image_path"])
+            rejected_path = manifest_dir / "test_rejected.csv"
+
+            def decision_files_snapshot():
+                return {
+                    path.name: (path.exists(), path.read_bytes() if path.exists() else None)
+                    for path in (verified_path, rejected_path)
+                }
+
+            stale_status = state.get_status()
+            stale_files = decision_files_snapshot()
+            with self.assertRaises(ValueError):
+                state.record_decision(
+                    "approve", expected_image_path="wrong/path.jpg"
+                )
+            self.assertEqual(state.get_status(), stale_status)
+            self.assertEqual(decision_files_snapshot(), stale_files)
+
+            state.record_decision("reject", reason="pinned specimen")
+            rejected_rows = read_rows(rejected_path, expected_rejected_columns)
+            self.assertEqual(len(rejected_rows), 1)
+            self.assertEqual(rejected_rows[0]["image_path"], candidates[2]["image_path"])
+            self.assertEqual(rejected_rows[0]["reason"], "pinned specimen")
+            self.assertTrue(rejected_rows[0]["rejected_at"])
+            datetime.fromisoformat(rejected_rows[0]["rejected_at"])
+
+            # Reopen from persisted decisions while approvals and rejection
+            # coexist. The newest timestamp is the rejection, so undo restores
+            # that candidate even though the original process is gone.
+            restart_root = project_root / "restart"
+            restart_manifest_dir = restart_root / "data" / "manifests"
+            restart_image_root = restart_root / "data" / "images" / "test_candidates"
+            restart_manifest_dir.mkdir(parents=True)
+            restart_candidates = []
+            for index, insect_class in enumerate(CLASSES[:4]):
+                image_path = restart_image_root / insect_class.slug / f"candidate-{index}.jpg"
+                image_path.parent.mkdir(parents=True, exist_ok=True)
+                image_path.write_bytes(jpeg_bytes((30 + 40 * index, 80 + 20 * index, 150)))
+                restart_candidates.append(
+                    {
+                        "image_path": str(image_path.relative_to(restart_root)),
+                        "label_idx": str(insect_class.idx),
+                        "label_slug": insect_class.slug,
+                        "source": "wikimedia",
+                        "source_url": f"https://example.test/restart-{index}",
+                        "title": f"Restart candidate {index}",
+                        "description": f"Restart description {index}",
+                        "categories": f"Restart category {index}",
+                        "license": "CC BY-SA 4.0",
+                        "attribution": f"Restart author {index}",
+                        "dhash": f"{index:016x}",
+                    }
+                )
+            with (restart_manifest_dir / "test_candidates.csv").open(
+                "w", newline="", encoding="utf-8"
+            ) as handle:
+                writer = csv.DictWriter(handle, fieldnames=candidate_columns)
+                writer.writeheader()
+                writer.writerows(restart_candidates)
+            restart_verified_rows = [
+                {
+                    "image_path": restart_candidates[index]["image_path"],
+                    "label_idx": restart_candidates[index]["label_idx"],
+                    "label_slug": restart_candidates[index]["label_slug"],
+                    "source": restart_candidates[index]["source"],
+                    "source_url": restart_candidates[index]["source_url"],
+                    "license": restart_candidates[index]["license"],
+                    "attribution": restart_candidates[index]["attribution"],
+                    "verified_at": timestamp,
+                }
+                for index, timestamp in (
+                    (0, "2025-01-01T00:00:00"),
+                    (2, "2025-01-03T00:00:00"),
+                )
+            ]
+            with (restart_manifest_dir / "test_verified.csv").open(
+                "w", newline="", encoding="utf-8"
+            ) as handle:
+                writer = csv.DictWriter(handle, fieldnames=expected_verified_columns)
+                writer.writeheader()
+                writer.writerows(restart_verified_rows)
+            restart_rejected_path = restart_manifest_dir / "test_rejected.csv"
+            with restart_rejected_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=expected_rejected_columns)
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "image_path": restart_candidates[1]["image_path"],
+                        "reason": "pinned specimen",
+                        "rejected_at": "2025-01-02T00:00:00",
+                    }
+                )
+
+            restarted_with_pending = verify_ui.VerificationState(restart_root)
+            restart_status = restarted_with_pending.get_status()
+            self.assertEqual(restart_status["reviewed_count"], 3)
+            self.assertEqual(restart_status["remaining_count"], 1)
+            self.assertEqual(restart_status["total_approved"], 2)
+            self.assertTrue(restart_status["can_undo"])
+            self.assertEqual(
+                restart_status["current"]["image_path"],
+                restart_candidates[3]["image_path"],
+            )
+            restarted_with_pending.record_decision("undo")
+            remaining_restart_verified = read_rows(
+                restart_manifest_dir / "test_verified.csv",
+                expected_verified_columns,
+            )
+            self.assertEqual(len(remaining_restart_verified), 1)
+            self.assertEqual(
+                remaining_restart_verified[0]["image_path"],
+                restart_candidates[0]["image_path"],
+            )
+            self.assertEqual(
+                restarted_with_pending.get_status()["current"]["image_path"],
+                restart_candidates[2]["image_path"],
+            )
+            restarted_with_pending.record_decision("undo")
+            self.assertEqual(
+                read_rows(restart_manifest_dir / "test_verified.csv", expected_verified_columns),
+                remaining_restart_verified,
+            )
+            self.assertEqual(
+                read_rows(restart_rejected_path, expected_rejected_columns), []
+            )
+            self.assertEqual(
+                restarted_with_pending.get_status()["current"]["image_path"],
+                restart_candidates[1]["image_path"],
+            )
+
+            rejected_status = state.get_status()
+            self.assertEqual(rejected_status["remaining_count"], 0)
+            self.assertIsNone(rejected_status["current"])
+
+            state.record_decision("undo")
+            self.assertEqual(read_rows(rejected_path, expected_rejected_columns), [])
+            self.assertEqual(
+                read_rows(verified_path, expected_verified_columns), verified_rows
+            )
+            undo_reject_status = state.get_status()
+            self.assertEqual(undo_reject_status["current"]["image_path"], candidates[2]["image_path"])
+
+            state.record_decision("undo")
+            remaining_verified_rows = read_rows(
+                verified_path, expected_verified_columns
+            )
+            self.assertEqual(len(remaining_verified_rows), 1)
+            self.assertEqual(
+                remaining_verified_rows[0]["image_path"], candidates[0]["image_path"]
+            )
+            undo_approve_status = state.get_status()
+            self.assertEqual(undo_approve_status["current"]["image_path"], candidates[1]["image_path"])
+
+            resumed_state = verify_ui.VerificationState(project_root)
+            resumed_status = resumed_state.get_status()
+            self.assertEqual(resumed_status["reviewed_count"], 1)
+            self.assertEqual(resumed_status["remaining_count"], 2)
+            self.assertEqual(resumed_status["total_approved"], 1)
+            self.assertEqual(
+                resumed_status["current"]["image_path"], candidates[1]["image_path"]
+            )
+
+    def test_http_server_serves_ui_state_decisions_and_images(self):
+        def jpeg_bytes(color):
+            buffer = BytesIO()
+            Image.new("RGB", (40, 30), color=color).save(buffer, format="JPEG")
+            return buffer.getvalue()
+
+        candidate_columns = [
+            "image_path",
+            "label_idx",
+            "label_slug",
+            "source",
+            "source_url",
+            "title",
+            "description",
+            "categories",
+            "license",
+            "attribution",
+            "dhash",
+        ]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifest_dir = project_root / "data" / "manifests"
+            image_dir = project_root / "data" / "images" / "test_candidates" / CLASSES[0].slug
+            manifest_dir.mkdir(parents=True)
+            image_dir.mkdir(parents=True)
+
+            image_bytes = jpeg_bytes((45, 115, 185))
+            candidate_image_path = image_dir / "candidate-0.jpg"
+            candidate_image_path.write_bytes(image_bytes)
+            candidates = [
+                {
+                    "image_path": str(candidate_image_path.relative_to(project_root)),
+                    "label_idx": str(CLASSES[0].idx),
+                    "label_slug": CLASSES[0].slug,
+                    "source": "wikimedia",
+                    "source_url": "https://commons.wikimedia.org/wiki/File:Candidate.jpg",
+                    "title": "Candidate image",
+                    "description": "A test insect",
+                    "categories": "Test insects",
+                    "license": "CC BY-SA 4.0",
+                    "attribution": "Test photographer",
+                    "dhash": "0000000000000000",
+                },
+                {
+                    "image_path": str(
+                        (image_dir / "candidate-1.jpg").relative_to(project_root)
+                    ),
+                    "label_idx": str(CLASSES[1].idx),
+                    "label_slug": CLASSES[1].slug,
+                    "source": "personal",
+                    "source_url": "",
+                    "title": "Second candidate",
+                    "description": "Another test insect",
+                    "categories": "Other test insects",
+                    "license": "CC BY-SA 4.0",
+                    "attribution": "Another photographer",
+                    "dhash": "0000000000000001",
+                },
+            ]
+            Image.new("RGB", (40, 30), color=(150, 100, 50)).save(
+                image_dir / "candidate-1.jpg", format="JPEG"
+            )
+            with (manifest_dir / "test_candidates.csv").open(
+                "w", newline="", encoding="utf-8"
+            ) as handle:
+                writer = csv.DictWriter(handle, fieldnames=candidate_columns)
+                writer.writeheader()
+                writer.writerows(candidates)
+
+            server = verify_ui.create_server(project_root, host="127.0.0.1", port=0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            host, port = server.server_address[:2]
+            base_url = f"http://{host}:{port}"
+            try:
+                with urlopen(f"{base_url}/") as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIn("text/html", response.headers.get("Content-Type", ""))
+                    page = response.read().decode("utf-8")
+
+                for shortcut in ('"KeyA"', '"a"', '"KeyR"', '"r"', '"KeyZ"', '"z"'):
+                    with self.subTest(shortcut=shortcut):
+                        self.assertIn(shortcut, page)
+                for digit in "0123456789":
+                    with self.subTest(relabel_digit=digit):
+                        self.assertIn(digit, page)
+                self.assertIn("/api/decision", page)
+                self.assertIn("approve", page)
+                self.assertIn("reject", page)
+                self.assertIn("undo", page)
+                self.assertIn("label_idx", page)
+                self.assertIn("approved_counts", page)
+                self.assertIn("event.repeat", page)
+                self.assertIn("^https?:", page)
+                self.assertIn("JSON.stringify", page)
+                self.assertRegex(
+                    page,
+                    r"(?:body\.image_path\s*=|JSON\.stringify\(\s*\{[^}]*image_path)",
+                )
+                for insect_class in CLASSES:
+                    with self.subTest(rendered_class=insect_class.slug):
+                        self.assertIn(insect_class.display_name, page)
+
+                with urlopen(f"{base_url}/api/state") as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIn(
+                        "application/json",
+                        response.headers.get("Content-Type", ""),
+                    )
+                    initial_status = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(initial_status["total_candidates"], 2)
+                self.assertEqual(initial_status["reviewed_count"], 0)
+                self.assertEqual(initial_status["remaining_count"], 2)
+                self.assertEqual(initial_status["total_approved"], 0)
+                self.assertEqual(
+                    initial_status["approved_counts"],
+                    {insect_class.slug: 0 for insect_class in CLASSES},
+                )
+                current = initial_status["current"]
+                self.assertEqual(current["image_path"], candidates[0]["image_path"])
+                self.assertTrue(current["image_url"].startswith("/images/"))
+
+                with urlopen(f"{base_url}{current['image_url']}") as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertIn(
+                        "image/jpeg", response.headers.get("Content-Type", "")
+                    )
+                    self.assertEqual(response.read(), candidate_image_path.read_bytes())
+
+                request = Request(
+                    f"{base_url}/api/decision",
+                    data=json.dumps(
+                        {
+                            "action": "approve",
+                            "label_idx": 2,
+                            "image_path": current["image_path"],
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(request) as response:
+                    self.assertEqual(response.status, 200)
+                    approved_status = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(approved_status["total_approved"], 1)
+                self.assertEqual(
+                    approved_status["approved_counts"][CLASSES[2].slug], 1
+                )
+
+                with urlopen(f"{base_url}/api/state") as response:
+                    updated_status = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(updated_status["total_approved"], 1)
+                self.assertEqual(
+                    updated_status["current"]["image_path"], candidates[1]["image_path"]
+                )
+
+                verified_path = manifest_dir / "test_verified.csv"
+                rejected_path = manifest_dir / "test_rejected.csv"
+
+                def decision_file_bytes():
+                    return {
+                        path.name: path.read_bytes() if path.exists() else None
+                        for path in (verified_path, rejected_path)
+                    }
+
+                before_missing_path_posts = decision_file_bytes()
+                for payload in (
+                    {"action": "approve"},
+                    {"action": "reject", "image_path": None},
+                    {"action": "approve", "image_path": "   "},
+                ):
+                    request = Request(
+                        f"{base_url}/api/decision",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.subTest(missing_image_path_payload=payload):
+                        try:
+                            urlopen(request)
+                        except HTTPError as error:
+                            self.assertEqual(error.code, 400)
+                            error.read()
+                        else:
+                            self.fail("Expected missing image_path to be rejected")
+                        with urlopen(f"{base_url}/api/state") as response:
+                            missing_path_status = json.loads(
+                                response.read().decode("utf-8")
+                            )
+                        self.assertEqual(missing_path_status, updated_status)
+                        self.assertEqual(
+                            decision_file_bytes(), before_missing_path_posts
+                        )
+
+                stale_request = Request(
+                    f"{base_url}/api/decision",
+                    data=json.dumps(
+                        {
+                            "action": "approve",
+                            "image_path": candidates[0]["image_path"],
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    urlopen(stale_request)
+                except HTTPError as error:
+                    self.assertEqual(error.code, 409)
+                    stale_payload = json.loads(error.read().decode("utf-8"))
+                else:
+                    self.fail("Expected stale decision to be rejected")
+                self.assertIn("state", stale_payload)
+                self.assertEqual(stale_payload["state"]["total_approved"], 1)
+                self.assertEqual(
+                    stale_payload["state"]["current"]["image_path"],
+                    candidates[1]["image_path"],
+                )
+
+                with urlopen(f"{base_url}/api/state") as response:
+                    after_stale_status = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(after_stale_status["total_approved"], 1)
+                self.assertEqual(
+                    after_stale_status["current"]["image_path"],
+                    candidates[1]["image_path"],
+                )
+
+                self.assertEqual(decision_file_bytes(), before_missing_path_posts)
+                with verified_path.open(newline="", encoding="utf-8") as handle:
+                    reader = csv.DictReader(handle)
+                    verified_rows = list(reader)
+                    self.assertEqual(
+                        reader.fieldnames,
+                        [
+                            "image_path",
+                            "label_idx",
+                            "label_slug",
+                            "source",
+                            "source_url",
+                            "license",
+                            "attribution",
+                            "verified_at",
+                        ],
+                    )
+                self.assertEqual(len(verified_rows), 1)
+                self.assertEqual(verified_rows[0]["label_idx"], "2")
+                self.assertEqual(verified_rows[0]["label_slug"], CLASSES[2].slug)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    def test_http_server_blocks_path_traversal_and_invalid_decisions(self):
+        candidate_columns = [
+            "image_path",
+            "label_idx",
+            "label_slug",
+            "source",
+            "source_url",
+            "title",
+            "description",
+            "categories",
+            "license",
+            "attribution",
+            "dhash",
+        ]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifest_dir = project_root / "data" / "manifests"
+            image_dir = (
+                project_root / "data" / "images" / "test_candidates" / CLASSES[0].slug
+            )
+            manifest_dir.mkdir(parents=True)
+            image_dir.mkdir(parents=True)
+
+            secret_path = project_root / "secret.txt"
+            secret_path.write_text("TOP-SECRET-SENTINEL", encoding="utf-8")
+            candidate_path = image_dir / "candidate.jpg"
+            Image.new("RGB", (40, 30), color=(70, 120, 170)).save(
+                candidate_path, format="JPEG"
+            )
+            candidate = {
+                "image_path": str(candidate_path.relative_to(project_root)),
+                "label_idx": str(CLASSES[0].idx),
+                "label_slug": CLASSES[0].slug,
+                "source": "wikimedia",
+                "source_url": "https://example.test/source",
+                "title": "Candidate",
+                "description": "Test image",
+                "categories": "Test category",
+                "license": "CC BY-SA 4.0",
+                "attribution": "Test author",
+                "dhash": "0000000000000000",
+            }
+            candidates_path = manifest_dir / "test_candidates.csv"
+            with candidates_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=candidate_columns)
+                writer.writeheader()
+                writer.writerow(candidate)
+
+            server = verify_ui.create_server(project_root, host="127.0.0.1", port=0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            port = server.server_address[1]
+            try:
+                traversal_paths = (
+                    "/images/../../secret.txt",
+                    "/images/%2e%2e/%2e%2e/secret.txt",
+                    "/images/../manifests/test_candidates.csv",
+                )
+                for path in traversal_paths:
+                    with self.subTest(path=path):
+                        connection = http.client.HTTPConnection(
+                            "127.0.0.1", port, timeout=5
+                        )
+                        try:
+                            connection.request("GET", path)
+                            response = connection.getresponse()
+                            body = response.read().decode("utf-8", errors="replace")
+                            self.assertIn(response.status, {403, 404})
+                            self.assertNotIn("TOP-SECRET-SENTINEL", body)
+                        finally:
+                            connection.close()
+
+                def get_state():
+                    connection = http.client.HTTPConnection(
+                        "127.0.0.1", port, timeout=5
+                    )
+                    try:
+                        connection.request("GET", "/api/state")
+                        response = connection.getresponse()
+                        self.assertEqual(response.status, 200)
+                        return json.loads(response.read().decode("utf-8"))
+                    finally:
+                        connection.close()
+
+                def csv_snapshot():
+                    return {
+                        path.name: path.read_bytes()
+                        for path in manifest_dir.glob("*.csv")
+                    }
+
+                initial_state = get_state()
+                initial_csvs = csv_snapshot()
+                invalid_requests = (
+                    ("malformed JSON", b"{bad"),
+                    ("unknown action", b'{"action":"delete"}'),
+                    ("list action", b'{"action":[]}'),
+                    ("object action", b'{"action":{"bad":1}}'),
+                    (
+                        "out-of-range relabel",
+                        b'{"action":"approve","label_idx":99}',
+                    ),
+                    (
+                        "non-integer relabel",
+                        b'{"action":"approve","label_idx":"abc"}',
+                    ),
+                    ("undo with empty stack", b'{"action":"undo"}'),
+                )
+                for name, body in invalid_requests:
+                    with self.subTest(invalid_request=name):
+                        connection = http.client.HTTPConnection(
+                            "127.0.0.1", port, timeout=5
+                        )
+                        try:
+                            connection.request(
+                                "POST",
+                                "/api/decision",
+                                body=body,
+                                headers={"Content-Type": "application/json"},
+                            )
+                            response = connection.getresponse()
+                            response.read()
+                            self.assertEqual(response.status, 400)
+                        finally:
+                            connection.close()
+                        self.assertEqual(get_state(), initial_state)
+                        self.assertEqual(csv_snapshot(), initial_csvs)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
