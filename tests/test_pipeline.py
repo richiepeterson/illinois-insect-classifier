@@ -1,6 +1,7 @@
 import unittest
 
 import csv
+import math
 from io import BytesIO
 from pathlib import Path
 import tempfile
@@ -9,6 +10,7 @@ from unittest.mock import patch
 from PIL import Image
 
 import src.data_inat as data_inat
+import src.data_test as data_test
 from src.data_inat import (
     MANIFEST_COLUMNS,
     observer_grouped_split,
@@ -990,3 +992,956 @@ class TestInatPipeline(unittest.TestCase):
                     ),
                     5,
                 )
+
+
+class TestWikimediaAndDhash(unittest.TestCase):
+    def test_compute_dhash_and_hamming_distance(self):
+        def make_insect_like_image():
+            image = Image.new("RGB", (224, 224))
+            pixels = image.load()
+            for y in range(224):
+                for x in range(224):
+                    value = (
+                        18
+                        + 0.82 * x
+                        + 0.12 * y
+                        + 3 * math.sin(x / 14)
+                        + 2 * math.cos(y / 17)
+                        + 2 * math.sin((x + y) / 19)
+                    )
+                    # Low-contrast geometric regions suggest a body and wings.
+                    body = 92 <= x <= 132 and 57 <= y <= 174
+                    left_wing = ((x - 79) / 39) ** 2 + ((y - 96) / 29) ** 2 <= 1
+                    right_wing = ((x - 145) / 39) ** 2 + ((y - 96) / 29) ** 2 <= 1
+                    if body or left_wing or right_wing:
+                        value += 4
+                    gray = round(value)
+                    pixels[x, y] = (gray, gray, gray)
+            return image
+
+        uniform_image = Image.new("RGB", (64, 64), color=(127, 127, 127))
+        uniform_hash = data_test.compute_dhash(uniform_image)
+        self.assertIsInstance(uniform_hash, int)
+        self.assertGreaterEqual(uniform_hash, 0)
+        self.assertLessEqual(uniform_hash, (1 << 64) - 1)
+        self.assertEqual(uniform_hash, 0)
+
+        # Independently calculated from the 9x8 RGB pixels below: each row's
+        # horizontal luma-comparison bits are packed MSB-first.
+        color_palette = (
+            (200, 0, 0),
+            (0, 200, 0),
+            (0, 0, 255),
+            (200, 150, 0),
+        )
+        color_image = Image.new("RGB", (9, 8))
+        color_pixels = color_image.load()
+        for y in range(8):
+            for x in range(9):
+                color_pixels[x, y] = color_palette[
+                    (x * x + 3 * x * y + 5 * y * y + 2 * x + y) % 4
+                ]
+        self.assertEqual(data_test.compute_dhash(color_image), 0xAA88AA11AA88AA11)
+
+        source = make_insect_like_image()
+        source_hash = data_test.compute_dhash(source)
+        self.assertIsInstance(source_hash, int)
+        self.assertGreaterEqual(source_hash, 0)
+        self.assertLessEqual(source_hash, (1 << 64) - 1)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image_path = Path(temp_dir) / "insect.png"
+            source.save(image_path, format="PNG")
+            path_hash = data_test.compute_dhash(image_path)
+        self.assertEqual(path_hash, source_hash)
+
+        hamming_distance = data_test.hamming_distance
+        self.assertEqual(hamming_distance(source_hash, source_hash), 0)
+        self.assertEqual(hamming_distance(0, (1 << 64) - 1), 64)
+        self.assertEqual(hamming_distance(0b1010, 0b0011), 2)
+
+        identical_copy = source.copy()
+        self.assertLessEqual(
+            hamming_distance(source_hash, data_test.compute_dhash(identical_copy)), 8
+        )
+
+        jpeg_buffer = BytesIO()
+        source.save(jpeg_buffer, format="JPEG", quality=75)
+        jpeg_buffer.seek(0)
+        with Image.open(jpeg_buffer) as recompressed:
+            jpeg_copy = recompressed.copy()
+        self.assertLessEqual(
+            hamming_distance(source_hash, data_test.compute_dhash(jpeg_copy)), 8
+        )
+
+        resized_copy = source.resize((200, 200))
+        self.assertLessEqual(
+            hamming_distance(source_hash, data_test.compute_dhash(resized_copy)), 8
+        )
+
+        inverted_copy = source.convert("L").point(lambda value: 255 - value)
+        self.assertGreater(
+            hamming_distance(source_hash, data_test.compute_dhash(inverted_copy)), 8
+        )
+
+    def test_metadata_and_commons_candidate_filtering(self):
+        clean_fields = {
+            "title": "Apis mellifera Illinois",
+            "categories": "Anthophila of United States|Honeybees",
+            "credit": "Own work",
+            "artist": "Jane Doe",
+            "description": "Bee on goldenrod in Illinois",
+        }
+        self.assertFalse(
+            data_test.is_blocked_metadata(
+                clean_fields["title"],
+                clean_fields["categories"],
+                clean_fields["credit"],
+                clean_fields["artist"],
+                clean_fields["description"],
+            )
+        )
+
+        blocked_keywords = (
+            "iNaturalist",
+            "Diagram",
+            "ILLUSTRATION",
+            "Drawing",
+            "MaP",
+            "Pinned",
+            "Specimen",
+        )
+        for field in clean_fields:
+            for keyword in blocked_keywords:
+                with self.subTest(field=field, keyword=keyword):
+                    isolated_fields = dict(clean_fields)
+                    isolated_fields[field] = f"Only this field contains {keyword}"
+                    self.assertTrue(
+                        data_test.is_blocked_metadata(
+                            isolated_fields["title"],
+                            isolated_fields["categories"],
+                            isolated_fields["credit"],
+                            isolated_fields["artist"],
+                            isolated_fields["description"],
+                        )
+                    )
+
+        def make_page_info(
+            *, mime="image/jpeg", width=224, height=128, title=None,
+            categories=None, extmetadata=None,
+        ):
+            image_extension = "png" if mime == "image/png" else "jpg"
+            metadata = {
+                "Categories": {"value": "Anthophila of United States|Honeybees"},
+                "Credit": {
+                    "value": '<span class="int-own-work">Own work</span>'
+                },
+                "Artist": {"value": "Jane Doe"},
+                "ImageDescription": {
+                    "value": "Bee on goldenrod in Illinois"
+                },
+                "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                "Attribution": {"value": "Jane Doe"},
+            }
+            if extmetadata:
+                metadata.update(extmetadata)
+            return {
+                "title": title or "File:Apis mellifera Illinois.jpg",
+                "categories": categories
+                if categories is not None
+                else [{"title": "Category:Anthophila of United States"}],
+                "imageinfo": [
+                    {
+                        "url": f"https://upload.wikimedia.org/example/image.{image_extension}",
+                        "thumburl": (
+                            "https://upload.wikimedia.org/example/640px-"
+                            f"image.{image_extension}"
+                        ),
+                        "mime": mime,
+                        "width": width,
+                        "height": height,
+                        "extmetadata": metadata,
+                    }
+                ],
+            }
+
+        for mime in ("image/jpeg", "image/png"):
+            with self.subTest(accepted_mime=mime):
+                self.assertTrue(
+                    data_test.is_valid_commons_candidate(
+                        make_page_info(mime=mime, width=224, height=128),
+                        min_width=224,
+                    )
+                )
+
+        for width, height in ((223, 128), (224, 127)):
+            with self.subTest(rejected_dimensions=(width, height)):
+                self.assertFalse(
+                    data_test.is_valid_commons_candidate(
+                        make_page_info(width=width, height=height), min_width=224
+                    )
+                )
+
+        for mime in ("image/svg+xml", "application/pdf", "image/gif"):
+            with self.subTest(rejected_mime=mime):
+                self.assertFalse(
+                    data_test.is_valid_commons_candidate(
+                        make_page_info(mime=mime), min_width=224
+                    )
+                )
+
+        blocked_page_infos = (
+            (
+                "top-level title",
+                make_page_info(title="File:Apis mellifera iNaturalist.jpg"),
+            ),
+            (
+                "top-level categories",
+                make_page_info(
+                    categories=[{"title": "Category:pinned bee images"}]
+                ),
+            ),
+            (
+                "Credit",
+                make_page_info(
+                    extmetadata={"Credit": {"value": "Pinned collection"}}
+                ),
+            ),
+            (
+                "Artist",
+                make_page_info(extmetadata={"Artist": {"value": "iNaturalist"}}),
+            ),
+            (
+                "ImageDescription",
+                make_page_info(
+                    extmetadata={
+                        "ImageDescription": {"value": "iNaturalist bee photo"}
+                    }
+                ),
+            ),
+            (
+                "extmetadata Categories with HTML",
+                make_page_info(
+                    extmetadata={
+                        "Categories": {
+                            "value": '<a href="/wiki/Category:iNaturalist">'
+                            "iNaturalist</a>"
+                        }
+                    }
+                ),
+            ),
+        )
+        for location, page_info in blocked_page_infos:
+            with self.subTest(blocked_location=location):
+                self.assertFalse(
+                    data_test.is_valid_commons_candidate(page_info, min_width=224)
+                )
+
+        entity_encoded_markup = "iNatural&lt;b&gt;ist&lt;/b&gt; observation"
+        with self.subTest(blocked_location="entity-encoded description"):
+            self.assertTrue(
+                data_test.is_blocked_metadata(
+                    "Apis mellifera",
+                    "Anthophila",
+                    "Own work",
+                    "Jane Doe",
+                    entity_encoded_markup,
+                )
+            )
+            self.assertFalse(
+                data_test.is_valid_commons_candidate(
+                    make_page_info(
+                        extmetadata={
+                            "ImageDescription": {"value": entity_encoded_markup}
+                        }
+                    ),
+                    min_width=224,
+                )
+            )
+
+        missing_thumbnail = make_page_info(width=900, height=800)
+        missing_thumbnail["imageinfo"][0]["thumburl"] = ""
+        with self.subTest(blocked_location="missing thumbnail URL"):
+            self.assertFalse(
+                data_test.is_valid_commons_candidate(
+                    missing_thumbnail, min_width=224
+                )
+            )
+
+    def test_deduplicate_candidates_drops_reference_and_self_collisions(self):
+        candidate_1 = {"name": "reference-boundary", "dhash": 0xFF}
+        candidate_2 = {"name": "retained-reference-distance-nine", "dhash": 0x1FF0000}
+        candidate_3 = {"name": "self-collision-boundary", "dhash": 0x1FF00FF}
+        candidate_4 = {"name": "close-only-to-rejected-candidate", "dhash": 0x1FF}
+
+        candidates = [candidate_1, candidate_2, candidate_3, candidate_4]
+        retained = data_test.deduplicate_candidates(
+            candidates, reference_hashes=[0], max_hamming=8
+        )
+
+        self.assertEqual(retained, [candidate_2, candidate_4])
+
+    def test_run_test_candidate_pipeline_mocked(self):
+        class FakeResponse:
+            def __init__(self, *, payload=None, content=b""):
+                self._payload = payload
+                self.content = content
+                self.status_code = 200
+
+            def json(self):
+                return self._payload
+
+            def raise_for_status(self):
+                return None
+
+        def image_with_transition(boundary):
+            image = Image.new("RGB", (900, 800))
+            pixels = image.load()
+            for x in range(900):
+                value = 0 if x < boundary * 100 else 255
+                for y in range(800):
+                    pixels[x, y] = (value, value, value)
+            return image
+
+        def jpeg_bytes(image):
+            buffer = BytesIO()
+            image.save(buffer, format="JPEG", quality=95)
+            return buffer.getvalue()
+
+        def write_manifest(path, row):
+            with path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=MANIFEST_COLUMNS)
+                writer.writeheader()
+                writer.writerow(row)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifests_dir = project_root / "data" / "manifests"
+            image_dir = project_root / "data" / "images"
+            personal_dir = (
+                project_root / "data" / "raw_test_personal" / "beetles"
+            )
+            manifests_dir.mkdir(parents=True)
+            image_dir.mkdir(parents=True)
+            personal_dir.mkdir(parents=True)
+
+            train_path = image_dir / "train_ref.jpg"
+            val_path = image_dir / "val_ref.jpg"
+            train_path.write_bytes(jpeg_bytes(image_with_transition(1)))
+            val_path.write_bytes(jpeg_bytes(image_with_transition(3)))
+            write_manifest(
+                manifests_dir / "train.csv",
+                {
+                    "image_path": str(train_path.relative_to(project_root)),
+                    "label_idx": 0,
+                    "label_slug": "beetles",
+                },
+            )
+            write_manifest(
+                manifests_dir / "val.csv",
+                {
+                    "image_path": str(val_path.relative_to(project_root)),
+                    "label_idx": 1,
+                    "label_slug": "butterflies_moths",
+                },
+            )
+
+            personal_image = image_with_transition(5)
+            personal_path = personal_dir / "my_beetle.png"
+            personal_image.save(personal_path, format="PNG")
+
+            # Each transition boundary gives a distinct, stable dHash. The
+            # personal Commons copy uses the same pixels as the local image.
+            image_contents = {
+                "https://upload.wikimedia.org/test/640px-image-personal-copy.jpg": jpeg_bytes(
+                    personal_image
+                ),
+                "https://upload.wikimedia.org/test/640px-image-train-copy.jpg": train_path.read_bytes(),
+                "https://upload.wikimedia.org/test/640px-image-val-copy.jpg": val_path.read_bytes(),
+                "https://upload.wikimedia.org/test/640px-image-blocked.jpg": jpeg_bytes(
+                    image_with_transition(4)
+                ),
+                "https://upload.wikimedia.org/test/640px-image-beetle-clean.jpg": jpeg_bytes(
+                    image_with_transition(7)
+                ),
+                "https://upload.wikimedia.org/test/640px-image-butterfly-primary.jpg": jpeg_bytes(
+                    image_with_transition(2)
+                ),
+                "https://upload.wikimedia.org/test/640px-image-butterfly-fallback.jpg": jpeg_bytes(
+                    image_with_transition(8)
+                ),
+            }
+
+            def commons_page(title, image_url, category, *, blocked=False):
+                metadata = {
+                    "Categories": {"value": category.removeprefix("Category:")},
+                    "Credit": {"value": "Own work"},
+                    "Artist": {"value": "Jane Doe"},
+                    "ImageDescription": {
+                        "value": "Bee on a flower in Illinois"
+                    },
+                    "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                    "Attribution": {"value": "Jane Doe"},
+                }
+                page_title = title
+                if blocked:
+                    page_title = "File:iNaturalist reference image.jpg"
+                extension = "png" if image_url.endswith(".png") else "jpg"
+                return {
+                    "title": page_title,
+                    "categories": [{"title": category}],
+                    "imageinfo": [
+                        {
+                            "url": image_url,
+                            "thumburl": (
+                                "https://upload.wikimedia.org/test/640px-"
+                                f"image-{Path(image_url).name}"
+                            ),
+                            "mime": "image/png" if extension == "png" else "image/jpeg",
+                            "width": 900,
+                            "height": 800,
+                            "extmetadata": metadata,
+                        }
+                    ],
+                }
+
+            page_sets = {
+                "Category:Coleoptera of Illinois": [
+                    commons_page(
+                        "File:Personal duplicate.jpg",
+                        "https://upload.wikimedia.org/test/personal-copy.jpg",
+                        "Category:Coleoptera of Illinois",
+                    ),
+                    commons_page(
+                        "File:Train duplicate.jpg",
+                        "https://upload.wikimedia.org/test/train-copy.jpg",
+                        "Category:Coleoptera of Illinois",
+                    ),
+                    commons_page(
+                        "File:Validation duplicate.jpg",
+                        "https://upload.wikimedia.org/test/val-copy.jpg",
+                        "Category:Coleoptera of Illinois",
+                    ),
+                    commons_page(
+                        "File:Blocked illustration.jpg",
+                        "https://upload.wikimedia.org/test/blocked.jpg",
+                        "Category:Coleoptera of Illinois",
+                        blocked=True,
+                    ),
+                    commons_page(
+                        "File:Clean beetle.jpg",
+                        "https://upload.wikimedia.org/test/beetle-clean.jpg",
+                        "Category:Coleoptera of Illinois",
+                    ),
+                ],
+                "Category:Lepidoptera of Illinois": [
+                    commons_page(
+                        "File:Primary butterfly.jpg",
+                        "https://upload.wikimedia.org/test/butterfly-primary.jpg",
+                        "Category:Lepidoptera of Illinois",
+                    )
+                ],
+                "Category:Lepidoptera of the United States": [
+                    commons_page(
+                        "File:Fallback butterfly.jpg",
+                        "https://upload.wikimedia.org/test/butterfly-fallback.jpg",
+                        "Category:Lepidoptera of the United States",
+                    )
+                ],
+            }
+            api_url = "https://commons.wikimedia.org/w/api.php"
+            api_calls = []
+            download_urls = []
+
+            def mocked_get(session, url, *args, **kwargs):
+                if url == api_url:
+                    params = kwargs.get("params", args[0] if args else {})
+                    params = dict(params or {})
+                    api_calls.append(
+                        {
+                            "url": url,
+                            "params": params,
+                            "user_agent": session.headers["User-Agent"],
+                        }
+                    )
+                    category = params.get("gcmtitle", params.get("cmtitle"))
+                    pages = page_sets.get(category, [])
+                    return FakeResponse(
+                        payload={
+                            "query": {
+                                "pages": {
+                                    str(index + 1): page
+                                    for index, page in enumerate(pages)
+                                }
+                            }
+                        }
+                    )
+                if url in image_contents:
+                    download_urls.append(url)
+                    return FakeResponse(content=image_contents[url])
+                raise AssertionError(f"Unexpected HTTP GET URL: {url}")
+
+            with (
+                patch("src.data_test.CLASSES", CLASSES[:2]),
+                patch("src.data_test.time.sleep"),
+                patch(
+                    "requests.Session.get",
+                    autospec=True,
+                    side_effect=mocked_get,
+                ),
+            ):
+                candidates = data_test.run_test_candidate_pipeline(
+                    project_root, target_per_class=2, max_hamming=8
+                )
+
+            expected_categories = [
+                "Category:Coleoptera of Illinois",
+                "Category:Lepidoptera of Illinois",
+                "Category:Lepidoptera of the United States",
+            ]
+            self.assertEqual([call["url"] for call in api_calls], [api_url] * 3)
+            self.assertEqual(
+                [
+                    call["params"].get("gcmtitle", call["params"].get("cmtitle"))
+                    for call in api_calls
+                ],
+                expected_categories,
+            )
+            for call in api_calls:
+                params = call["params"]
+                self.assertIn("CS441-Illinois-Insect-Classifier", call["user_agent"])
+                self.assertEqual(params.get("generator"), "categorymembers")
+                self.assertEqual(params.get("gcmtype"), "file")
+                self.assertEqual(params.get("prop"), "imageinfo|categories")
+                self.assertEqual(
+                    set(params.get("iiprop", "").split("|")),
+                    {"url", "size", "mime", "extmetadata"},
+                )
+                self.assertEqual(params.get("iiurlwidth"), 640)
+
+            expected_thumb_urls = {
+                "https://upload.wikimedia.org/test/640px-image-personal-copy.jpg",
+                "https://upload.wikimedia.org/test/640px-image-train-copy.jpg",
+                "https://upload.wikimedia.org/test/640px-image-val-copy.jpg",
+                "https://upload.wikimedia.org/test/640px-image-blocked.jpg",
+                "https://upload.wikimedia.org/test/640px-image-beetle-clean.jpg",
+                "https://upload.wikimedia.org/test/640px-image-butterfly-primary.jpg",
+                "https://upload.wikimedia.org/test/640px-image-butterfly-fallback.jpg",
+            }
+            self.assertTrue(download_urls)
+            self.assertTrue(set(download_urls).issubset(expected_thumb_urls))
+
+            self.assertEqual(len(candidates), 4)
+            candidates_path = manifests_dir / "test_candidates.csv"
+            self.assertTrue(candidates_path.is_file())
+            with candidates_path.open(newline="", encoding="utf-8") as handle:
+                reader = csv.DictReader(handle)
+                rows = list(reader)
+                self.assertEqual(
+                    reader.fieldnames,
+                    [
+                        "image_path",
+                        "label_idx",
+                        "label_slug",
+                        "source",
+                        "source_url",
+                        "title",
+                        "description",
+                        "categories",
+                        "license",
+                        "attribution",
+                        "dhash",
+                    ],
+                )
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(
+                {row["label_slug"] for row in rows},
+                {"beetles", "butterflies_moths"},
+            )
+            self.assertEqual(
+                sum(row["label_slug"] == "beetles" for row in rows), 2
+            )
+            self.assertEqual(
+                sum(row["label_slug"] == "butterflies_moths" for row in rows), 2
+            )
+            beetle_rows = [row for row in rows if row["label_slug"] == "beetles"]
+            self.assertIn("personal", {row["source"] for row in beetle_rows})
+            self.assertNotIn(
+                "File:Personal duplicate.jpg", {row["title"] for row in beetle_rows}
+            )
+            self.assertFalse(
+                any(
+                    "inaturalist" in " ".join(row.values()).casefold()
+                    for row in rows
+                )
+            )
+
+            reference_hashes = [
+                data_test.compute_dhash(train_path),
+                data_test.compute_dhash(val_path),
+            ]
+            retained_hashes = []
+            for row in rows:
+                resolved_image_path = (project_root / row["image_path"]).resolve()
+                self.assertIn(project_root.resolve(), resolved_image_path.parents)
+                self.assertTrue(resolved_image_path.is_file())
+                with Image.open(resolved_image_path) as saved_image:
+                    self.assertEqual(saved_image.format, "JPEG")
+                    self.assertEqual(saved_image.mode, "RGB")
+                image_hash = data_test.compute_dhash(resolved_image_path)
+                self.assertTrue(
+                    row["image_path"].startswith(
+                        f"data/images/test_candidates/{row['label_slug']}/"
+                    )
+                )
+                self.assertEqual(row["dhash"], f"{image_hash:016x}")
+                for reference_hash in reference_hashes:
+                    self.assertGreater(
+                        data_test.hamming_distance(image_hash, reference_hash), 8
+                    )
+                for retained_hash in retained_hashes:
+                    self.assertGreater(
+                        data_test.hamming_distance(image_hash, retained_hash), 8
+                    )
+                retained_hashes.append(image_hash)
+
+    def test_run_test_candidate_pipeline_edge_cases(self):
+        class FakeResponse:
+            def __init__(self, *, payload=None, content=b""):
+                self._payload = payload
+                self.content = content
+                self.status_code = 200
+
+            def json(self):
+                return self._payload
+
+            def raise_for_status(self):
+                return None
+
+        def jpeg_bytes(image):
+            buffer = BytesIO()
+            image.save(buffer, format="JPEG", quality=95)
+            return buffer.getvalue()
+
+        def pattern(boundary, *, size=(300, 240)):
+            image = Image.new("RGB", size)
+            pixels = image.load()
+            for x in range(size[0]):
+                value = 0 if x < boundary * (size[0] // 10) else 255
+                for y in range(size[1]):
+                    pixels[x, y] = (value, value, value)
+            return image
+
+        def write_manifest(path, rows=()):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=MANIFEST_COLUMNS)
+                writer.writeheader()
+                writer.writerows(rows)
+
+        def commons_page(title, thumburl, category):
+            return {
+                "title": title,
+                "categories": [{"title": category}],
+                "imageinfo": [
+                    {
+                        "url": "https://upload.wikimedia.org/test/original-"
+                        + Path(thumburl).name,
+                        "thumburl": thumburl,
+                        "mime": "image/jpeg",
+                        "width": 300,
+                        "height": 240,
+                        "extmetadata": {
+                            "Categories": {
+                                "value": category.removeprefix("Category:")
+                            },
+                            "Credit": {"value": "Own work"},
+                            "Artist": {"value": "Jane Doe"},
+                            "ImageDescription": {"value": "Insect on a flower"},
+                            "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                            "Attribution": {"value": "Jane Doe"},
+                        },
+                    }
+                ],
+            }
+
+        api_url = "https://commons.wikimedia.org/w/api.php"
+
+        # Missing manifests and missing reference images must fail before any
+        # Commons or image-download request can occur.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifests_dir = project_root / "data" / "manifests"
+            write_manifest(manifests_dir / "train.csv")
+            missing_val_get = patch(
+                "requests.Session.get",
+                autospec=True,
+                side_effect=AssertionError("HTTP request before reference validation"),
+            )
+            with (
+                patch("src.data_test.CLASSES", CLASSES[:1]),
+                patch("src.data_test.time.sleep"),
+                missing_val_get as mocked_get,
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    data_test.run_test_candidate_pipeline(project_root)
+            mocked_get.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifests_dir = project_root / "data" / "manifests"
+            write_manifest(
+                manifests_dir / "train.csv",
+                [
+                    {
+                        "image_path": "data/images/missing-reference.jpg",
+                        "label_idx": 0,
+                        "label_slug": "beetles",
+                    }
+                ],
+            )
+            write_manifest(manifests_dir / "val.csv")
+            missing_image_get = patch(
+                "requests.Session.get",
+                autospec=True,
+                side_effect=AssertionError("HTTP request before reference validation"),
+            )
+            with (
+                patch("src.data_test.CLASSES", CLASSES[:1]),
+                patch("src.data_test.time.sleep"),
+                missing_image_get as mocked_get,
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    data_test.run_test_candidate_pipeline(project_root)
+            mocked_get.assert_not_called()
+
+        # Personal images from all classes take priority over Commons images,
+        # even when the duplicate Commons result is seen in an earlier class.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifests_dir = project_root / "data" / "manifests"
+            write_manifest(manifests_dir / "train.csv")
+            write_manifest(manifests_dir / "val.csv")
+            moth_personal_dir = (
+                project_root / "data" / "raw_test_personal" / "butterflies_moths"
+            )
+            moth_personal_dir.mkdir(parents=True)
+            cross_class_image = pattern(5)
+            cross_class_image.save(moth_personal_dir / "my_moth.png", format="PNG")
+
+            duplicate_thumb = "https://upload.wikimedia.org/test/640px-cross-class.jpg"
+            clean_thumb = "https://upload.wikimedia.org/test/640px-clean-beetle.jpg"
+            clean_image = pattern(8)
+
+            primary_category = CLASSES[0].wikimedia_categories[0]
+            page_by_category = {
+                primary_category: [
+                    commons_page(
+                        "File:Cross-class duplicate.jpg",
+                        duplicate_thumb,
+                        primary_category,
+                    ),
+                    commons_page("File:Clean beetle.jpg", clean_thumb, primary_category),
+                ]
+            }
+            downloads = {
+                duplicate_thumb: jpeg_bytes(cross_class_image),
+                clean_thumb: jpeg_bytes(clean_image),
+            }
+
+            def cross_class_get(session, url, *args, **kwargs):
+                if url == api_url:
+                    params = dict(kwargs.get("params", args[0] if args else {}) or {})
+                    category = params.get("gcmtitle", params.get("cmtitle"))
+                    pages = page_by_category.get(category, [])
+                    return FakeResponse(
+                        payload={
+                            "query": {
+                                "pages": {
+                                    str(index + 1): result
+                                    for index, result in enumerate(pages)
+                                }
+                            }
+                        }
+                    )
+                if url in downloads:
+                    return FakeResponse(content=downloads[url])
+                raise AssertionError(f"Unexpected HTTP GET URL: {url}")
+
+            with (
+                patch("src.data_test.CLASSES", CLASSES[:2]),
+                patch("src.data_test.time.sleep"),
+                patch(
+                    "requests.Session.get",
+                    autospec=True,
+                    side_effect=cross_class_get,
+                ),
+            ):
+                data_test.run_test_candidate_pipeline(
+                    project_root, target_per_class=1, max_hamming=8
+                )
+
+            with (manifests_dir / "test_candidates.csv").open(
+                newline="", encoding="utf-8"
+            ) as handle:
+                cross_class_rows = list(csv.DictReader(handle))
+            self.assertEqual(len(cross_class_rows), 2)
+            beetle_rows = [
+                row for row in cross_class_rows if row["label_slug"] == "beetles"
+            ]
+            moth_rows = [
+                row
+                for row in cross_class_rows
+                if row["label_slug"] == "butterflies_moths"
+            ]
+            self.assertEqual(len(beetle_rows), 1)
+            self.assertEqual(len(moth_rows), 1)
+            self.assertEqual(beetle_rows[0]["title"], "File:Clean beetle.jpg")
+            self.assertEqual(moth_rows[0]["source"], "personal")
+            self.assertNotIn(
+                "File:Cross-class duplicate.jpg",
+                {row["title"] for row in cross_class_rows},
+            )
+
+        # File-query and subcategory-query continuation tokens both need to be
+        # followed so the target can be met from a later subcategory page.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifests_dir = project_root / "data" / "manifests"
+            write_manifest(manifests_dir / "train.csv")
+            write_manifest(manifests_dir / "val.csv")
+
+            primary_category = CLASSES[0].wikimedia_categories[0]
+            class_categories = CLASSES[0].wikimedia_categories
+            fallback_category = (
+                class_categories[1]
+                if len(class_categories) > 1
+                else primary_category.replace("Illinois", "United States")
+            )
+            first_thumb = "https://upload.wikimedia.org/test/640px-primary-page1.jpg"
+            second_thumb = "https://upload.wikimedia.org/test/640px-subcategory-page2.jpg"
+            file_downloads = {
+                first_thumb: jpeg_bytes(pattern(2)),
+                second_thumb: jpeg_bytes(pattern(7)),
+            }
+            first_candidate = commons_page(
+                "File:Primary page one.jpg", first_thumb, primary_category
+            )
+            second_candidate = commons_page(
+                "File:Second subcategory candidate.jpg",
+                second_thumb,
+                "Category:Yielding subcategory",
+            )
+            requests_seen = []
+
+            def pagination_get(session, url, *args, **kwargs):
+                if url != api_url:
+                    if url in file_downloads:
+                        return FakeResponse(content=file_downloads[url])
+                    raise AssertionError(f"Unexpected HTTP GET URL: {url}")
+
+                params = dict(kwargs.get("params", args[0] if args else {}) or {})
+                requests_seen.append(params)
+
+                if params.get("generator") == "categorymembers":
+                    category = params.get("gcmtitle")
+                    if category == primary_category:
+                        if params.get("gcmcontinue") == "file|page2":
+                            return FakeResponse(
+                                payload={"query": {"pages": {}}, "batchcomplete": True}
+                            )
+                        return FakeResponse(
+                            payload={
+                                "query": {
+                                    "pages": {"1": first_candidate}
+                                },
+                                "continue": {
+                                    "continue": "||",
+                                    "gcmcontinue": "file|page2",
+                                },
+                            }
+                        )
+                    if category == fallback_category:
+                        return FakeResponse(
+                            payload={"query": {"pages": {}}, "batchcomplete": True}
+                        )
+                    if category == "Category:Non-yielding subcategory":
+                        return FakeResponse(
+                            payload={"query": {"pages": {}}, "batchcomplete": True}
+                        )
+                    if category == "Category:Yielding subcategory":
+                        return FakeResponse(
+                            payload={"query": {"pages": {"2": second_candidate}}}
+                        )
+
+                if params.get("list") == "categorymembers" and params.get("cmtype") == "subcat":
+                    if params.get("cmcontinue") == "subcat|page2":
+                        return FakeResponse(
+                            payload={
+                                "query": {
+                                    "categorymembers": [
+                                        {
+                                            "pageid": 12,
+                                            "ns": 14,
+                                            "title": "Category:Yielding subcategory",
+                                        }
+                                    ]
+                                },
+                                "batchcomplete": True,
+                            }
+                        )
+                    return FakeResponse(
+                        payload={
+                            "query": {
+                                "categorymembers": [
+                                    {
+                                        "pageid": 11,
+                                        "ns": 14,
+                                        "title": "Category:Non-yielding subcategory",
+                                    }
+                                ]
+                            },
+                            "continue": {
+                                "continue": "||",
+                                "cmcontinue": "subcat|page2",
+                            },
+                        }
+                    )
+
+                raise AssertionError(f"Unexpected Commons parameters: {params}")
+
+            with (
+                patch("src.data_test.CLASSES", CLASSES[:1]),
+                patch("src.data_test.time.sleep"),
+                patch(
+                    "requests.Session.get",
+                    autospec=True,
+                    side_effect=pagination_get,
+                ),
+            ):
+                data_test.run_test_candidate_pipeline(
+                    project_root, target_per_class=2, max_hamming=8
+                )
+
+            self.assertTrue(
+                any(params.get("gcmcontinue") == "file|page2" for params in requests_seen)
+            )
+            self.assertTrue(
+                any(params.get("cmcontinue") == "subcat|page2" for params in requests_seen)
+            )
+            self.assertTrue(
+                any(
+                    params.get("generator") == "categorymembers"
+                    and params.get("gcmtitle") == fallback_category
+                    for params in requests_seen
+                )
+            )
+            with (manifests_dir / "test_candidates.csv").open(
+                newline="", encoding="utf-8"
+            ) as handle:
+                paginated_rows = list(csv.DictReader(handle))
+            self.assertEqual(len(paginated_rows), 2)
+            self.assertEqual(
+                {row["title"] for row in paginated_rows},
+                {"File:Primary page one.jpg", "File:Second subcategory candidate.jpg"},
+            )
