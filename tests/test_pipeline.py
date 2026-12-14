@@ -5,6 +5,7 @@ from datetime import datetime
 import http.client
 import json
 import math
+import numpy as np
 from io import BytesIO
 from pathlib import Path
 import tempfile
@@ -18,6 +19,7 @@ from PIL import Image
 import src.data_inat as data_inat
 import src.data_test as data_test
 import src.verify_ui as verify_ui
+import src.features as features
 from src.data_inat import (
     MANIFEST_COLUMNS,
     observer_grouped_split,
@@ -2510,6 +2512,7 @@ class TestVerifyUI(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=5)
 
+
     def test_http_server_blocks_path_traversal_and_invalid_decisions(self):
         candidate_columns = [
             "image_path",
@@ -2641,3 +2644,429 @@ class TestVerifyUI(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+
+class TestFeatureExtraction(unittest.TestCase):
+    def test_extract_color_features_shape_values_and_determinism(self):
+        manifest_columns = ["image_path", "label_idx"]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            image_dir = project_root / "data" / "images"
+            manifest_dir = project_root / "data" / "manifests"
+            image_dir.mkdir(parents=True)
+            manifest_dir.mkdir(parents=True)
+
+            red_path = image_dir / "pure-red.png"
+            green_blue_path = image_dir / "green-top-blue-bottom.png"
+            Image.new("RGB", (32, 32), color=(255, 0, 0)).save(red_path)
+            split_image = Image.new("RGB", (32, 32))
+            split_pixels = split_image.load()
+            for y in range(32):
+                for x in range(32):
+                    split_pixels[x, y] = (0, 255, 0) if y < 16 else (0, 0, 255)
+            split_image.save(green_blue_path)
+
+            manifest_path = manifest_dir / "train.csv"
+            with manifest_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=manifest_columns)
+                writer.writeheader()
+                writer.writerows(
+                    (
+                        {
+                            "image_path": str(red_path.relative_to(project_root)),
+                            "label_idx": 0,
+                        },
+                        {
+                            "image_path": str(
+                                green_blue_path.relative_to(project_root)
+                            ),
+                            "label_idx": 1,
+                        },
+                    )
+                )
+
+            features_array, labels, paths = features.extract_color_features(
+                manifest_path, project_root=project_root
+            )
+            repeated_features, repeated_labels, repeated_paths = (
+                features.extract_color_features(
+                    manifest_path, project_root=project_root
+                )
+            )
+
+            self.assertEqual(features_array.shape, (2, 240))
+            self.assertEqual(features_array.dtype, np.float32)
+            self.assertEqual(labels.tolist(), [0, 1])
+            self.assertEqual(labels.dtype, np.int64)
+            self.assertEqual(
+                paths,
+                [
+                    str(red_path),
+                    str(green_blue_path),
+                ],
+            )
+            self.assertTrue(np.isfinite(features_array).all())
+            for row in features_array:
+                for start in (0, 16, 32):
+                    self.assertAlmostEqual(
+                        float(row[start : start + 16].sum()), 1.0, places=5
+                    )
+                self.assertAlmostEqual(float(row[:48].sum()), 3.0, places=5)
+
+            self.assertEqual(float(features_array[0, 0]), 1.0)
+            self.assertEqual(float(features_array[0, 31]), 1.0)
+            self.assertEqual(float(features_array[0, 47]), 1.0)
+            np.testing.assert_array_equal(
+                features_array[0, 48:],
+                np.array([1.0, 0.0, 0.0] * 64, dtype=np.float32),
+            )
+
+            green_blue_hue = features_array[1, :16]
+            self.assertAlmostEqual(float(green_blue_hue[5]), 0.5, places=5)
+            self.assertAlmostEqual(float(green_blue_hue[10]), 0.5, places=5)
+            rgb_blocks = features_array[1, 48:].reshape(8, 8, 3)
+            np.testing.assert_array_equal(
+                rgb_blocks[:, :, 0], np.zeros((8, 8), dtype=np.float32)
+            )
+            np.testing.assert_array_equal(
+                rgb_blocks[:3],
+                np.tile(np.array([0.0, 1.0, 0.0], dtype=np.float32), (3, 8, 1)),
+            )
+            np.testing.assert_array_equal(
+                rgb_blocks[5:],
+                np.tile(np.array([0.0, 0.0, 1.0], dtype=np.float32), (3, 8, 1)),
+            )
+            self.assertTrue(np.all(rgb_blocks[3, :, 1] > 0.8))
+            self.assertTrue(np.all(rgb_blocks[3, :, 2] < 0.2))
+            self.assertTrue(np.all(rgb_blocks[4, :, 2] > 0.8))
+            self.assertTrue(np.all(rgb_blocks[4, :, 1] < 0.2))
+
+            np.testing.assert_array_equal(repeated_features, features_array)
+            np.testing.assert_array_equal(repeated_labels, labels)
+            self.assertEqual(repeated_paths, paths)
+
+    def test_extract_cnn_embeddings_resnet50_and_efficientnet_shapes_and_cache(self):
+        import torch
+        from torch import nn
+
+        class FakeResNet50(nn.Module):
+            def __init__(self, batch_sizes):
+                super().__init__()
+                self.fc = nn.Linear(2048, 1000)
+                self.batch_sizes = batch_sizes
+
+            def forward(self, tensor_batch):
+                self.assert_inference_ready(self, tensor_batch)
+                feature_values = tensor_batch[:, 0, 0, 0]
+                self.batch_sizes.append(tensor_batch.shape[0])
+                features_batch = feature_values[:, None].expand(-1, 2048)
+                return self.fc(features_batch)
+
+            @staticmethod
+            def assert_inference_ready(model, tensor_batch):
+                if model.training:
+                    raise AssertionError("Expected model in evaluation mode")
+                if not torch.is_inference_mode_enabled():
+                    raise AssertionError("Expected inference mode")
+
+        class FakeEfficientNetB0(nn.Module):
+            def __init__(self, batch_sizes):
+                super().__init__()
+                self.classifier = nn.Sequential(
+                    nn.Dropout(0.2), nn.Linear(1280, 1000)
+                )
+                self.batch_sizes = batch_sizes
+
+            def forward(self, tensor_batch):
+                self.assert_inference_ready(self, tensor_batch)
+                feature_values = tensor_batch[:, 0, 0, 0]
+                self.batch_sizes.append(tensor_batch.shape[0])
+                features_batch = feature_values[:, None].expand(-1, 1280)
+                return self.classifier(features_batch)
+
+            @staticmethod
+            def assert_inference_ready(model, tensor_batch):
+                if model.training:
+                    raise AssertionError("Expected model in evaluation mode")
+                if not torch.is_inference_mode_enabled():
+                    raise AssertionError("Expected inference mode")
+
+        class TransformSpy:
+            def __init__(self, transform_calls):
+                self.transform_calls = transform_calls
+
+            def __call__(self, image):
+                self.transform_calls.append(image.getpixel((0, 0))[0])
+                tensor = torch.zeros((3, 16, 16), dtype=torch.float32)
+                tensor[0].fill_(image.getpixel((0, 0))[0] / 255.0)
+                return tensor
+
+        class FakeWeights:
+            def __init__(self, transform):
+                self._transform = transform
+
+            def transforms(self):
+                return self._transform
+
+        class FakeWeightsEnum:
+            def __init__(self, transform):
+                self.DEFAULT = FakeWeights(transform)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            image_dir = project_root / "data" / "images" / "val"
+            manifest_dir = project_root / "data" / "manifests"
+            image_dir.mkdir(parents=True)
+            manifest_dir.mkdir(parents=True)
+
+            intensities = (20, 60, 100, 140, 180)
+            labels_expected = [0, 3, 1, 9, 4]
+            image_paths = []
+            rows = []
+            for index, (intensity, label_idx) in enumerate(
+                zip(intensities, labels_expected)
+            ):
+                image_path = image_dir / f"image-{index}.png"
+                Image.new("RGB", (20, 20), color=(intensity, index * 10, 255 - index)).save(
+                    image_path
+                )
+                image_paths.append(str(image_path))
+                rows.append(
+                    {
+                        "image_path": str(image_path.relative_to(project_root)),
+                        "label_idx": label_idx,
+                    }
+                )
+
+            manifest_path = manifest_dir / "val.csv"
+            with manifest_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=["image_path", "label_idx"])
+                writer.writeheader()
+                writer.writerows(rows)
+
+            resnet_batches = []
+            resnet_transform_calls = []
+            resnet_transform = TransformSpy(resnet_transform_calls)
+            resnet_weights = FakeWeightsEnum(resnet_transform)
+
+            def make_resnet50(*args, **kwargs):
+                return FakeResNet50(resnet_batches)
+
+            with (
+                patch.object(features, "resnet50", side_effect=make_resnet50),
+                patch.object(features, "ResNet50_Weights", resnet_weights),
+            ):
+                resnet_embeddings, resnet_labels, resnet_paths = (
+                    features.extract_cnn_embeddings(
+                        manifest_path,
+                        "resnet50",
+                        project_root=project_root,
+                        batch_size=2,
+                        num_workers=0,
+                    )
+                )
+
+            self.assertEqual(resnet_batches, [2, 2, 1])
+            self.assertEqual(len(resnet_transform_calls), 5)
+            self.assertEqual(resnet_embeddings.shape, (5, 2048))
+            self.assertEqual(resnet_embeddings.dtype, np.float32)
+            self.assertTrue(np.isfinite(resnet_embeddings).all())
+            self.assertEqual(resnet_labels.tolist(), labels_expected)
+            self.assertEqual(resnet_paths, image_paths)
+            encoded_values = resnet_embeddings[:, 0]
+            expected_values = np.array(intensities, dtype=np.float32) / 255.0
+            np.testing.assert_allclose(encoded_values, expected_values, rtol=0, atol=1e-7)
+            self.assertTrue(np.all(np.diff(encoded_values) > 0))
+
+            efficientnet_batches = []
+            efficientnet_transform_calls = []
+            efficientnet_transform = TransformSpy(efficientnet_transform_calls)
+            efficientnet_weights = FakeWeightsEnum(efficientnet_transform)
+
+            def make_efficientnet(*args, **kwargs):
+                return FakeEfficientNetB0(efficientnet_batches)
+
+            npz_path = project_root / "artifacts" / "efficientnet-val.npz"
+            with (
+                patch.object(
+                    features,
+                    "efficientnet_b0",
+                    side_effect=make_efficientnet,
+                ),
+                patch.object(
+                    features,
+                    "EfficientNet_B0_Weights",
+                    efficientnet_weights,
+                ),
+            ):
+                efficientnet_embeddings, efficientnet_labels, efficientnet_paths = (
+                    features.extract_cnn_embeddings(
+                        manifest_path,
+                        "efficientnet_b0",
+                        project_root=project_root,
+                        output_path=npz_path,
+                        batch_size=2,
+                        num_workers=0,
+                    )
+                )
+
+            self.assertEqual(efficientnet_batches, [2, 2, 1])
+            self.assertEqual(len(efficientnet_transform_calls), 5)
+            self.assertEqual(efficientnet_embeddings.shape, (5, 1280))
+            self.assertEqual(efficientnet_embeddings.dtype, np.float32)
+            self.assertTrue(np.isfinite(efficientnet_embeddings).all())
+            self.assertEqual(efficientnet_labels.tolist(), labels_expected)
+            self.assertEqual(efficientnet_paths, image_paths)
+            self.assertTrue(np.all(np.diff(efficientnet_embeddings[:, 0]) > 0))
+            self.assertTrue(npz_path.is_file())
+            with np.load(npz_path) as cache:
+                self.assertEqual(
+                    set(cache.files), {"embeddings", "labels", "paths"}
+                )
+                np.testing.assert_array_equal(cache["embeddings"], efficientnet_embeddings)
+                np.testing.assert_array_equal(cache["labels"], efficientnet_labels)
+                np.testing.assert_array_equal(cache["paths"], efficientnet_paths)
+
+    def test_cache_split_features_and_invalid_inputs(self):
+        manifest_columns = ["image_path", "label_idx"]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifest_dir = project_root / "data" / "manifests"
+            image_dir = project_root / "data" / "images"
+            manifest_dir.mkdir(parents=True)
+            image_dir.mkdir(parents=True)
+
+            split_manifests = {
+                "train": "train.csv",
+                "val": "val.csv",
+                "test": "test_verified.csv",
+            }
+            for split, filename in split_manifests.items():
+                image_path = image_dir / f"{split}.jpg"
+                Image.new("RGB", (24, 24), color=(30, 60, 90)).save(
+                    image_path, format="JPEG"
+                )
+                with (manifest_dir / filename).open(
+                    "w", newline="", encoding="utf-8"
+                ) as handle:
+                    writer = csv.DictWriter(handle, fieldnames=manifest_columns)
+                    writer.writeheader()
+                    writer.writerow(
+                        {
+                            "image_path": str(image_path.relative_to(project_root)),
+                            "label_idx": 2,
+                        }
+                    )
+
+            embeddings_dir = project_root / "artifacts" / "embeddings"
+            embeddings_dir.mkdir(parents=True)
+            train_cache = embeddings_dir / "color_train.npz"
+            sentinel_embeddings = np.full((1, 240), 9.25, dtype=np.float32)
+            sentinel_labels = np.array([7], dtype=np.int64)
+            sentinel_paths = np.array(["sentinel.jpg"])
+            np.savez_compressed(
+                train_cache,
+                embeddings=sentinel_embeddings,
+                labels=sentinel_labels,
+                paths=sentinel_paths,
+            )
+
+            with patch.object(
+                features,
+                "extract_color_features",
+                side_effect=AssertionError("should not recompute on cache hit"),
+            ) as extract_color:
+                cached_paths = features.cache_split_features(
+                    project_root, "train", backbones=("color",), force=False
+                )
+            self.assertEqual(
+                cached_paths,
+                {"color": project_root / "artifacts" / "embeddings" / "color_train.npz"},
+            )
+            extract_color.assert_not_called()
+            with np.load(train_cache) as cache:
+                np.testing.assert_array_equal(cache["embeddings"], sentinel_embeddings)
+                np.testing.assert_array_equal(cache["labels"], sentinel_labels)
+                np.testing.assert_array_equal(cache["paths"], sentinel_paths)
+
+            refreshed_embeddings = np.full((1, 240), -1.5, dtype=np.float32)
+            refreshed_labels = np.array([2], dtype=np.int64)
+            refreshed_paths = np.array([str(image_dir / "train.jpg")])
+            with patch.object(
+                features,
+                "extract_color_features",
+                return_value=(
+                    refreshed_embeddings,
+                    refreshed_labels,
+                    refreshed_paths,
+                ),
+            ) as extract_color:
+                forced_paths = features.cache_split_features(
+                    project_root, "train", backbones=("color",), force=True
+                )
+            extract_color.assert_called_once()
+            self.assertEqual(forced_paths["color"], train_cache)
+            with np.load(train_cache) as cache:
+                np.testing.assert_array_equal(cache["embeddings"], refreshed_embeddings)
+                np.testing.assert_array_equal(cache["labels"], refreshed_labels)
+                np.testing.assert_array_equal(cache["paths"], refreshed_paths)
+                self.assertFalse(np.all(cache["embeddings"] == 9.25))
+
+            cnn_embeddings = np.arange(4, dtype=np.float32).reshape(1, 4)
+            cnn_labels = np.array([2], dtype=np.int64)
+            expected_manifest_paths = {
+                "resnet50": manifest_dir / "val.csv",
+                "efficientnet_b0": manifest_dir / "test_verified.csv",
+            }
+
+            def mocked_extract_cnn(manifest_path, backbone_name, **kwargs):
+                self.assertEqual(
+                    Path(manifest_path), expected_manifest_paths[backbone_name]
+                )
+                return cnn_embeddings, cnn_labels, np.array(["mock-image.jpg"])
+
+            with patch.object(
+                features,
+                "extract_cnn_embeddings",
+                side_effect=mocked_extract_cnn,
+            ) as extract_cnn:
+                val_paths = features.cache_split_features(
+                    project_root, "val", backbones=("resnet50",)
+                )
+                test_paths = features.cache_split_features(
+                    project_root, "test", backbones=("efficientnet_b0",)
+                )
+            self.assertEqual(extract_cnn.call_count, 2)
+            expected_val_cache = embeddings_dir / "resnet50_val.npz"
+            expected_test_cache = embeddings_dir / "efficientnet_b0_test.npz"
+            self.assertEqual(val_paths["resnet50"], expected_val_cache)
+            self.assertEqual(test_paths["efficientnet_b0"], expected_test_cache)
+            self.assertTrue(expected_val_cache.is_file())
+            self.assertTrue(expected_test_cache.is_file())
+
+            with self.assertRaises(ValueError):
+                features.cache_split_features(
+                    project_root, "train", backbones=("vgg16",), force=True
+                )
+            with self.assertRaises(ValueError):
+                features.cache_split_features(
+                    project_root, "dev", backbones=("color",), force=True
+                )
+
+            empty_manifest = manifest_dir / "empty.csv"
+            with empty_manifest.open("w", newline="", encoding="utf-8") as handle:
+                csv.writer(handle).writerow(manifest_columns)
+            with self.assertRaises(ValueError):
+                features.extract_color_features(
+                    empty_manifest, project_root=project_root
+                )
+
+            with self.assertRaises(FileNotFoundError):
+                features.cache_split_features(
+                    project_root / "missing-project",
+                    "train",
+                    backbones=("color",),
+                    force=True,
+                )
