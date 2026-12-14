@@ -105,3 +105,7 @@ python -m src.evaluate --project-root .
 # 10. Run unit test suite (41 tests)
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
+
+## Acknowledgments
+
+AI coding assistance was used for software implementation, test scaffolding, and documentation formatting; all experiments, manual dataset verification, slides, and video narration were conducted and verified by the author.
