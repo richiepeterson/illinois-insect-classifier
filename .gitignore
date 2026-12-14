@@ -1,0 +1,10 @@
+data/images/
+data/raw_test_personal/
+artifacts/embeddings/
+artifacts/checkpoints/*.pt
+artifacts/checkpoints/*.pkl
+artifacts/checkpoints/*.joblib
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
