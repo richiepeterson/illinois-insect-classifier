@@ -21,6 +21,7 @@ import src.data_test as data_test
 import src.verify_ui as verify_ui
 import src.features as features
 import src.train_baselines as train_baselines
+import src.train_finetune as train_finetune
 from src.data_inat import (
     MANIFEST_COLUMNS,
     observer_grouped_split,
@@ -3956,3 +3957,1281 @@ class TestBaselineTraining(unittest.TestCase):
 
             self.assertEqual(output_path.read_bytes(), original_bytes)
             self.assertEqual(list(checkpoints_dir.glob("*.tmp")), [])
+
+
+class TestFinetuneResNet50(unittest.TestCase):
+    # Catches incorrect pretrained-weight loading, layer freezing, classifier
+    # replacement, or discriminative optimizer groups and hyperparameters.
+    def test_build_model_freezes_early_layers_and_configures_discriminative_optimizer(
+        self,
+    ):
+        import torch
+        from torch import nn
+
+        class DummyComponent(nn.Module):
+            def __init__(self, value):
+                super().__init__()
+                self.weight = nn.Parameter(torch.full((value,), float(value)))
+
+        class DummyResNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv1 = DummyComponent(1)
+                self.bn1 = DummyComponent(2)
+                self.layer1 = DummyComponent(3)
+                self.layer2 = DummyComponent(4)
+                self.layer3 = DummyComponent(5)
+                self.layer4 = DummyComponent(6)
+                self.fc = nn.Linear(2048, 1000)
+
+        captured_weights = []
+
+        def make_resnet50(*, weights):
+            captured_weights.append(weights)
+            return DummyResNet()
+
+        expected_weights = train_finetune.ResNet50_Weights.DEFAULT
+        with patch.object(
+            train_finetune, "resnet50", side_effect=make_resnet50
+        ) as resnet50:
+            model = train_finetune.build_resnet50_finetune_model(
+                num_classes=10, pretrained=True
+            )
+            resnet50.assert_called_once_with(weights=expected_weights)
+
+            resnet50.reset_mock()
+            unpretrained_model = train_finetune.build_resnet50_finetune_model(
+                num_classes=10, pretrained=False
+            )
+            resnet50.assert_called_once_with(weights=None)
+
+        self.assertEqual(captured_weights, [expected_weights, None])
+        self.assertIsInstance(unpretrained_model, nn.Module)
+
+        for layer_name in ("conv1", "bn1", "layer1", "layer2", "layer3"):
+            with self.subTest(frozen_layer=layer_name):
+                parameters = list(getattr(model, layer_name).parameters())
+                self.assertTrue(parameters)
+                self.assertTrue(
+                    all(parameter.requires_grad is False for parameter in parameters)
+                )
+
+        layer4_parameters = list(model.layer4.parameters())
+        self.assertTrue(layer4_parameters)
+        self.assertTrue(
+            all(parameter.requires_grad is True for parameter in layer4_parameters)
+        )
+
+        self.assertIsInstance(model.fc, nn.Sequential)
+        self.assertEqual(len(model.fc), 2)
+        self.assertIsInstance(model.fc[0], nn.Dropout)
+        self.assertEqual(model.fc[0].p, 0.2)
+        self.assertIsInstance(model.fc[1], nn.Linear)
+        self.assertEqual(model.fc[1].in_features, 2048)
+        self.assertEqual(model.fc[1].out_features, 10)
+        fc_parameters = list(model.fc.parameters())
+        self.assertTrue(fc_parameters)
+        self.assertTrue(
+            all(parameter.requires_grad is True for parameter in fc_parameters)
+        )
+
+        optimizer, scheduler, criterion = train_finetune.build_optimizer(
+            model, epochs=7
+        )
+        self.assertIsInstance(optimizer, torch.optim.AdamW)
+        self.assertEqual(len(optimizer.param_groups), 2)
+        group0_parameters = {
+            id(parameter) for parameter in optimizer.param_groups[0]["params"]
+        }
+        group1_parameters = {
+            id(parameter) for parameter in optimizer.param_groups[1]["params"]
+        }
+        self.assertEqual(
+            group0_parameters, {id(parameter) for parameter in model.layer4.parameters()}
+        )
+        self.assertEqual(
+            group1_parameters, {id(parameter) for parameter in model.fc.parameters()}
+        )
+        self.assertTrue(group0_parameters.isdisjoint(group1_parameters))
+        self.assertTrue(
+            all(
+                parameter.requires_grad
+                for group in optimizer.param_groups
+                for parameter in group["params"]
+            )
+        )
+        self.assertEqual(optimizer.param_groups[0]["lr"], 1e-4)
+        self.assertEqual(optimizer.param_groups[0]["weight_decay"], 1e-2)
+        self.assertEqual(optimizer.param_groups[1]["lr"], 1e-3)
+        self.assertEqual(optimizer.param_groups[1]["weight_decay"], 1e-2)
+
+        self.assertIsInstance(scheduler, torch.optim.lr_scheduler.CosineAnnealingLR)
+        self.assertIs(scheduler.optimizer, optimizer)
+        self.assertEqual(scheduler.T_max, 7)
+        self.assertIsInstance(criterion, nn.CrossEntropyLoss)
+        self.assertTrue(math.isclose(criterion.label_smoothing, 0.1))
+
+    # Catches selecting the final epoch instead of the best validation tuple,
+    # incorrect history/checkpoint outputs, frozen/trainable weight mistakes,
+    # or enabling flip TTA when it does not improve macro F1.
+    def test_train_finetune_selects_best_checkpoint_writes_history_and_gates_tta(
+        self,
+    ):
+        import inspect
+        import os
+        import torch
+        from torch import nn
+        from torch.nn import functional as torch_functional
+        from torchvision import transforms as vision_transforms
+        from unittest.mock import Mock
+
+        train_signature = inspect.signature(train_finetune.train_finetune)
+        self.assertEqual(train_signature.parameters["epochs"].default, 7)
+        self.assertEqual(train_signature.parameters["batch_size"].default, 32)
+        self.assertEqual(train_signature.parameters["num_workers"].default, 8)
+
+        expected_train_transform_types = (
+            vision_transforms.RandomResizedCrop,
+            vision_transforms.RandomHorizontalFlip,
+            vision_transforms.ColorJitter,
+        )
+        train_transforms = train_finetune.get_train_transforms()
+        self.assertIsInstance(train_transforms, vision_transforms.Compose)
+        transform_indices = []
+        for transform_type in expected_train_transform_types:
+            matching_indices = [
+                index
+                for index, item in enumerate(train_transforms.transforms)
+                if isinstance(item, transform_type)
+            ]
+            self.assertEqual(len(matching_indices), 1)
+            transform_indices.append(matching_indices[0])
+        self.assertEqual(transform_indices, sorted(transform_indices))
+        random_crop = next(
+            item
+            for item in train_transforms.transforms
+            if isinstance(item, vision_transforms.RandomResizedCrop)
+        )
+        self.assertEqual(tuple(random_crop.size), (224, 224))
+        self.assertEqual(tuple(random_crop.scale), (0.6, 1.0))
+        color_jitter = next(
+            item
+            for item in train_transforms.transforms
+            if isinstance(item, vision_transforms.ColorJitter)
+        )
+        self.assertEqual(color_jitter.brightness, (0.8, 1.2))
+        self.assertEqual(color_jitter.contrast, (0.8, 1.2))
+        self.assertEqual(color_jitter.saturation, (0.8, 1.2))
+        self.assertEqual(color_jitter.hue, (-0.05, 0.05))
+        train_normalize = next(
+            item
+            for item in train_transforms.transforms
+            if isinstance(item, vision_transforms.Normalize)
+        )
+        self.assertEqual(tuple(train_normalize.mean), (0.485, 0.456, 0.406))
+        self.assertEqual(tuple(train_normalize.std), (0.229, 0.224, 0.225))
+
+        eval_transforms = train_finetune.get_eval_transforms()
+        expected_eval_transforms = (
+            train_finetune.ResNet50_Weights.DEFAULT.transforms()
+        )
+
+        def as_tuple(value):
+            if isinstance(value, (tuple, list)):
+                return tuple(value)
+            return (value,)
+
+        for attribute in (
+            "crop_size",
+            "resize_size",
+            "mean",
+            "std",
+            "interpolation",
+            "antialias",
+        ):
+            if hasattr(expected_eval_transforms, attribute) and hasattr(eval_transforms, attribute):
+                with self.subTest(eval_transform_attribute=attribute):
+                    self.assertEqual(
+                        as_tuple(getattr(eval_transforms, attribute)),
+                        as_tuple(getattr(expected_eval_transforms, attribute)),
+                    )
+
+        def find_transform(transform, transform_type):
+            if isinstance(transform, transform_type):
+                return transform
+            for child in getattr(transform, "transforms", ()):
+                found = find_transform(child, transform_type)
+                if found is not None:
+                    return found
+            return None
+
+        if hasattr(expected_eval_transforms, "crop_size") and not hasattr(
+            eval_transforms, "crop_size"
+        ):
+            crop = find_transform(eval_transforms, vision_transforms.CenterCrop)
+            resize = find_transform(eval_transforms, vision_transforms.Resize)
+            normalize = find_transform(eval_transforms, vision_transforms.Normalize)
+            self.assertIsNotNone(crop)
+            self.assertIsNotNone(resize)
+            self.assertIsNotNone(normalize)
+            self.assertEqual(
+                as_tuple(crop.size),
+                as_tuple(expected_eval_transforms.crop_size),
+            )
+            self.assertEqual(
+                as_tuple(resize.size),
+                as_tuple(expected_eval_transforms.resize_size),
+            )
+            self.assertEqual(
+                tuple(normalize.mean), tuple(expected_eval_transforms.mean)
+            )
+            self.assertEqual(
+                tuple(normalize.std), tuple(expected_eval_transforms.std)
+            )
+
+        class ScaleStage(nn.Module):
+            def __init__(self, channels):
+                super().__init__()
+                self.scale = nn.Parameter(torch.ones(channels))
+
+            def forward(self, tensor):
+                return tensor * self.scale.view(1, -1, 1, 1)
+
+        class TinyResNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv1 = nn.Conv2d(3, 4, kernel_size=1, bias=False)
+                self.bn1 = nn.BatchNorm2d(4)
+                self.layer1 = ScaleStage(4)
+                self.layer2 = ScaleStage(4)
+                self.layer3 = ScaleStage(4)
+                self.layer4 = nn.Linear(4, 2048)
+                self.fc = nn.Linear(2048, 1000)
+                self.register_buffer("_epoch_marker", torch.tensor(0, dtype=torch.int64))
+                self.validation_state_snapshots = {}
+
+            def forward(self, images):
+                if not self.training:
+                    epoch = int(self._epoch_marker.item())
+                    if epoch >= 1 and epoch not in self.validation_state_snapshots:
+                        self.validation_state_snapshots[epoch] = {
+                            name: value.detach().clone()
+                            for name, value in self.state_dict().items()
+                        }
+                    if epoch == 2:
+                        # Labels are [0, 0, 0, 0, 1, 2]. This produces 3/6
+                        # correct and macro-F1 0.6, above the 4/15 score of
+                        # the all-class-0 predictions in epochs one and three.
+                        predicted_classes = (0, 1, 1, 1, 1, 2)
+                    else:
+                        # This also makes two-view TTA no better than the
+                        # selected single-view validation predictions.
+                        predicted_classes = (0, 0, 0, 0, 0, 0)
+                    logits = images.new_full((len(images), 10), -8.0)
+                    for row in range(len(images)):
+                        class_idx = predicted_classes[row % len(predicted_classes)]
+                        logits[row, class_idx] = 8.0
+                    return logits
+
+                self._epoch_marker.add_(1)
+                features = self.conv1(images)
+                features = self.bn1(features)
+                features = self.layer1(features)
+                features = self.layer2(features)
+                features = self.layer3(features)
+                features = torch_functional.adaptive_avg_pool2d(
+                    features, output_size=(1, 1)
+                ).flatten(1)
+                features = self.layer4(features)
+                return self.fc(features)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            manifests_dir = project_root / "data" / "manifests"
+            images_dir = project_root / "data" / "images"
+            manifests_dir.mkdir(parents=True)
+
+            def write_split(split, labels):
+                split_dir = images_dir / split
+                split_dir.mkdir(parents=True)
+                rows = []
+                for index, label_idx in enumerate(labels):
+                    image_path = split_dir / f"{split}-{index}.jpg"
+                    color = (
+                        (35 + 31 * index) % 256,
+                        (70 + 23 * label_idx) % 256,
+                        (210 - 17 * index) % 256,
+                    )
+                    Image.new("RGB", (32, 32), color=color).save(
+                        image_path, format="JPEG"
+                    )
+                    rows.append(
+                        {
+                            "image_path": str(image_path.relative_to(project_root)),
+                            "label_idx": label_idx,
+                            "label_slug": f"class_{label_idx}",
+                        }
+                    )
+
+                manifest_path = manifests_dir / f"{split}.csv"
+                with manifest_path.open("w", newline="", encoding="utf-8") as handle:
+                    writer = csv.DictWriter(
+                        handle, fieldnames=["image_path", "label_idx", "label_slug"]
+                    )
+                    writer.writeheader()
+                    writer.writerows(rows)
+
+            train_labels = (0, 0, 1, 1, 2, 2)
+            val_labels = (0, 0, 0, 0, 1, 2)
+            write_split("train", train_labels)
+            write_split("val", val_labels)
+
+            torch.manual_seed(41)
+            np.random.seed(41)
+            created_models = []
+
+            def make_resnet50(*, weights):
+                self.assertIsNone(weights)
+                model = TinyResNet()
+                created_models.append(model)
+                return model
+
+            real_build_optimizer = train_finetune.build_optimizer
+            scheduler_step_spies = []
+            initial_post_build_states = []
+
+            def build_optimizer_with_step_spy(*args, **kwargs):
+                initial_post_build_states.append(
+                    {
+                        name: value.detach().clone()
+                        for name, value in args[0].state_dict().items()
+                    }
+                )
+                optimizer, scheduler, criterion = real_build_optimizer(
+                    *args, **kwargs
+                )
+                scheduler_step = Mock(wraps=scheduler.step)
+                scheduler.step = scheduler_step
+                scheduler_step_spies.append(scheduler_step)
+                return optimizer, scheduler, criterion
+
+            real_set_num_threads = torch.set_num_threads
+            previous_thread_count = torch.get_num_threads()
+            thread_counts = []
+
+            def record_set_num_threads(thread_count):
+                thread_counts.append(thread_count)
+                return real_set_num_threads(thread_count)
+
+            try:
+                with (
+                    patch.object(train_finetune, "resnet50", side_effect=make_resnet50),
+                    patch.object(
+                        train_finetune,
+                        "build_optimizer",
+                        side_effect=build_optimizer_with_step_spy,
+                    ),
+                    patch.object(
+                        torch, "set_num_threads", side_effect=record_set_num_threads
+                    ),
+                ):
+                    train_finetune.train_finetune(
+                        project_root,
+                        epochs=3,
+                        batch_size=6,
+                        num_workers=0,
+                        pretrained=False,
+                    )
+            finally:
+                real_set_num_threads(previous_thread_count)
+
+            self.assertEqual(thread_counts, [min(24, os.cpu_count() or 24)])
+            self.assertEqual(len(scheduler_step_spies), 1)
+            self.assertEqual(scheduler_step_spies[0].call_count, 3)
+            self.assertEqual(len(created_models), 1)
+            model = created_models[0]
+            self.assertEqual(set(model.validation_state_snapshots), {1, 2, 3})
+            self.assertEqual(len(initial_post_build_states), 1)
+            initial_post_build_state = initial_post_build_states[0]
+
+            frozen_layers = ("conv1", "bn1", "layer1", "layer2", "layer3")
+            for layer_name in frozen_layers:
+                with self.subTest(frozen_layer=layer_name):
+                    frozen_layer = getattr(model, layer_name)
+                    for parameter_kind, named_values in (
+                        ("parameter", frozen_layer.named_parameters()),
+                        ("buffer", frozen_layer.named_buffers()),
+                    ):
+                        for name, value in named_values:
+                            state_name = f"{layer_name}.{name}"
+                            with self.subTest(
+                                frozen_layer=layer_name,
+                                parameter_kind=parameter_kind,
+                                name=name,
+                            ):
+                                self.assertTrue(
+                                    torch.equal(
+                                        initial_post_build_state[state_name],
+                                        value.detach(),
+                                    )
+                                )
+                    frozen_layer_state = frozen_layer.state_dict()
+                    self.assertTrue(frozen_layer_state)
+                    for name, value in frozen_layer_state.items():
+                        state_name = f"{layer_name}.{name}"
+                        with self.subTest(
+                            frozen_layer=layer_name,
+                            state_value=name,
+                        ):
+                            self.assertTrue(
+                                torch.equal(
+                                    initial_post_build_state[state_name],
+                                    value.detach(),
+                                )
+                            )
+
+            for layer_name in ("layer4", "fc"):
+                with self.subTest(updated_layer=layer_name):
+                    self.assertTrue(
+                        any(
+                            not torch.equal(
+                                initial_post_build_state[
+                                    f"{layer_name}.{parameter_name}"
+                                ],
+                                parameter.detach(),
+                            )
+                            for parameter_name, parameter in getattr(
+                                model, layer_name
+                            ).named_parameters()
+                        )
+                    )
+
+            history_path = (
+                project_root / "artifacts" / "metrics" / "finetune_history.csv"
+            )
+            with history_path.open(newline="", encoding="utf-8") as handle:
+                history_reader = csv.DictReader(handle)
+                self.assertEqual(
+                    history_reader.fieldnames,
+                    [
+                        "epoch",
+                        "train_loss",
+                        "val_top1_acc",
+                        "val_macro_f1",
+                        "epoch_seconds",
+                        "is_best",
+                    ],
+                )
+                history_rows = list(history_reader)
+                self.assertEqual(len(history_rows), 3)
+            self.assertEqual([row["epoch"] for row in history_rows], ["1", "2", "3"])
+            best_rows = [row for row in history_rows if row["is_best"] == "True"]
+            self.assertEqual([row["epoch"] for row in best_rows], ["2"])
+
+            self.assertTrue(
+                math.isclose(float(history_rows[0]["val_top1_acc"]), 4 / 6)
+            )
+            self.assertTrue(
+                math.isclose(float(history_rows[2]["val_top1_acc"]), 4 / 6)
+            )
+            self.assertTrue(
+                math.isclose(float(history_rows[1]["val_top1_acc"]), 3 / 6)
+            )
+            self.assertTrue(
+                math.isclose(float(history_rows[0]["val_macro_f1"]), 4 / 15)
+            )
+            self.assertTrue(
+                math.isclose(float(history_rows[2]["val_macro_f1"]), 4 / 15)
+            )
+            self.assertTrue(
+                math.isclose(float(history_rows[1]["val_macro_f1"]), 0.6)
+            )
+            self.assertGreater(
+                float(history_rows[1]["val_macro_f1"]),
+                float(history_rows[0]["val_macro_f1"]),
+            )
+            self.assertGreater(
+                float(history_rows[1]["val_macro_f1"]),
+                float(history_rows[2]["val_macro_f1"]),
+            )
+            self.assertLess(
+                float(history_rows[1]["val_top1_acc"]),
+                float(history_rows[0]["val_top1_acc"]),
+            )
+
+            checkpoint_path = (
+                project_root
+                / "artifacts"
+                / "checkpoints"
+                / "resnet50_finetuned.pt"
+            )
+            checkpoint = torch.load(checkpoint_path, map_location="cpu")
+            self.assertEqual(checkpoint["best_epoch"], 2)
+            epoch_two_state = model.validation_state_snapshots[2]
+            self.assertEqual(
+                set(checkpoint["model_state_dict"]), set(epoch_two_state)
+            )
+            for name, expected_value in epoch_two_state.items():
+                with self.subTest(checkpoint_parameter=name):
+                    self.assertTrue(
+                        torch.equal(checkpoint["model_state_dict"][name], expected_value)
+                    )
+            self.assertFalse(
+                all(
+                    torch.equal(
+                        checkpoint["model_state_dict"][name],
+                        model.validation_state_snapshots[3][name],
+                    )
+                    for name in checkpoint["model_state_dict"]
+                )
+            )
+
+            logits_path = (
+                project_root / "artifacts" / "metrics" / "finetuned_logits.npz"
+            )
+            with np.load(logits_path) as outputs:
+                self.assertFalse(bool(outputs["use_tta"].item()))
+
+    # Catches malformed validation logits output, test-data leakage when the
+    # test gate is closed, incorrect evaluation mode, or missing-input handling.
+    def test_finetuned_logits_npz_and_eval_only_include_test_gating(self):
+        import inspect
+        import torch
+        from torch import nn
+        from sklearn.metrics import f1_score
+
+        self.assertIs(
+            inspect.signature(
+                train_finetune.evaluate_finetuned_checkpoint
+            ).parameters["include_test"].default,
+            False,
+        )
+
+        class AsymmetricResNet(nn.Module):
+            def __init__(self, *, single_view_errors):
+                super().__init__()
+                self.conv1 = nn.Conv2d(3, 4, kernel_size=1, bias=False)
+                self.bn1 = nn.BatchNorm2d(4)
+                self.layer1 = nn.Identity()
+                self.layer2 = nn.Identity()
+                self.layer3 = nn.Identity()
+                self.layer4 = nn.Linear(4, 2048)
+                self.fc = nn.Linear(2048, 1000)
+                self.register_buffer("_checkpoint_bias", torch.zeros(10))
+                self.single_view_errors = single_view_errors
+                self.forward_observations = []
+
+            def forward(self, images):
+                self.forward_observations.append(
+                    (self.training, torch.is_inference_mode_enabled())
+                )
+                left_mean = images[:, 0, :, :112].mean(dim=(1, 2))
+                right_mean = images[:, 0, :, 112:].mean(dim=(1, 2))
+                delta = left_mean - right_mean
+                if self.single_view_errors:
+                    class_zero = 1.0 + delta
+                    class_one = 0.5 - delta
+                else:
+                    class_zero = 5.0 + delta
+                    class_one = -5.0 - delta
+                classifier = self.fc[1] if isinstance(self.fc, nn.Sequential) else self.fc
+                logits = images.new_zeros((len(images), 10))
+                logits[:, 0] = class_zero
+                logits[:, 1] = class_one
+                logits = logits + 0.0 * (
+                    classifier.weight.sum() + classifier.bias.sum()
+                )
+                return logits + self._checkpoint_bias.unsqueeze(0)
+
+        probe_model = AsymmetricResNet(single_view_errors=True).eval()
+        probe_images = torch.zeros((2, 3, 224, 224), dtype=torch.float32)
+        probe_images[:, 0, :, :112] = 0.0
+        probe_images[:, 0, :, 112:] = 1.0
+        with torch.inference_mode():
+            probe_single = train_finetune.compute_logits(
+                probe_model, probe_images, use_tta=False
+            )
+            probe_original = probe_model(probe_images)
+            probe_flipped = probe_model(torch.flip(probe_images, dims=[3]))
+            probe_tta = train_finetune.compute_logits(
+                probe_model, probe_images, use_tta=True
+            )
+        probe_single = torch.as_tensor(probe_single)
+        probe_tta = torch.as_tensor(probe_tta)
+        torch.testing.assert_close(probe_single, probe_original)
+        self.assertFalse(torch.equal(probe_original, probe_flipped))
+        torch.testing.assert_close(
+            probe_tta, 0.5 * (probe_original + probe_flipped), rtol=0, atol=0
+        )
+        probability_average = 0.5 * (
+            torch.softmax(probe_original, dim=1)
+            + torch.softmax(probe_flipped, dim=1)
+        )
+        self.assertFalse(
+            torch.allclose(torch.softmax(probe_tta, dim=1), probability_average)
+        )
+
+        expected_npz_keys = {
+            "val_logits",
+            "val_probs",
+            "val_labels",
+            "val_preds",
+            "use_tta",
+        }
+
+        def image_array(image, transform):
+            return transform(image.convert("RGB"))
+
+        def expected_logits(model, project_root, manifest_name):
+            manifest_path = project_root / "data" / "manifests" / manifest_name
+            with manifest_path.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            transform = train_finetune.get_eval_transforms()
+            tensors = []
+            labels = []
+            for row in rows:
+                with Image.open(project_root / row["image_path"]) as image:
+                    tensors.append(image_array(image, transform))
+                labels.append(int(row["label_idx"]))
+            batches = torch.stack(tensors)
+            model.eval()
+            with torch.inference_mode():
+                original_logits = model(batches)
+                flipped_logits = model(torch.flip(batches, dims=[3]))
+            return original_logits.cpu().numpy(), flipped_logits.cpu().numpy(), np.asarray(labels)
+
+        def write_split(project_root, split, records):
+            manifest_path = project_root / "data" / "manifests" / f"{split}.csv"
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            rows = []
+            for index, (label, orientation) in enumerate(records):
+                image_path = (
+                    project_root / "data" / "images" / split / f"{split}-{index}.jpg"
+                )
+                image_path.parent.mkdir(parents=True, exist_ok=True)
+                left_value, right_value = (
+                    (35, 220) if orientation == "left-low" else (220, 35)
+                )
+                image = Image.new("RGB", (224, 224))
+                pixels = image.load()
+                for y in range(224):
+                    for x in range(224):
+                        value = left_value if x < 112 else right_value
+                        pixels[x, y] = (value, 90 + index, 180 - index)
+                image.save(image_path, format="JPEG")
+                rows.append(
+                    {
+                        "image_path": str(image_path.relative_to(project_root)),
+                        "label_idx": label,
+                        "label_slug": f"class_{label}",
+                    }
+                )
+
+            with manifest_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(
+                    handle, fieldnames=["image_path", "label_idx", "label_slug"]
+                )
+                writer.writeheader()
+                writer.writerows(rows)
+            return rows
+
+        def probabilities_from_logits(logits):
+            shifted = logits - logits.max(axis=1, keepdims=True)
+            exp_logits = np.exp(shifted)
+            return exp_logits / exp_logits.sum(axis=1, keepdims=True)
+
+        def train_case(project_root, *, single_view_errors):
+            write_split(
+                project_root,
+                "train",
+                ((0, "left-low"), (1, "right-low"), (2, "left-low"), (0, "right-low")),
+            )
+            # Every validation label is class 0. The left-low pattern makes
+            # single-view logits predict class 1 when that mode is enabled;
+            # horizontal flip averaging cancels the asymmetry and predicts 0.
+            write_split(
+                project_root,
+                "val",
+                ((0, "left-low"), (0, "left-low"), (0, "left-low"), (0, "left-low")),
+            )
+
+            created_models = []
+
+            def make_resnet50(*, weights):
+                self.assertIsNone(weights)
+                model = AsymmetricResNet(single_view_errors=single_view_errors)
+                created_models.append(model)
+                return model
+
+            with patch.object(
+                train_finetune, "resnet50", side_effect=make_resnet50
+            ):
+                train_finetune.train_finetune(
+                    project_root,
+                    epochs=1,
+                    batch_size=2,
+                    num_workers=0,
+                    pretrained=False,
+                    include_test=False,
+                )
+            self.assertTrue(created_models)
+            return created_models
+
+        def assert_saved_split(outputs, prefix, model, project_root, manifest_name, *, use_tta):
+            original, flipped, expected_labels = expected_logits(
+                model, project_root, manifest_name
+            )
+            expected = 0.5 * (original + flipped) if use_tta else original
+            np.testing.assert_allclose(outputs[f"{prefix}_logits"], expected, rtol=0, atol=0)
+            expected_probs = probabilities_from_logits(expected)
+            np.testing.assert_allclose(
+                outputs[f"{prefix}_probs"], expected_probs, rtol=1e-6, atol=1e-7
+            )
+            np.testing.assert_array_equal(outputs[f"{prefix}_labels"], expected_labels)
+            np.testing.assert_array_equal(
+                outputs[f"{prefix}_preds"], np.argmax(expected, axis=1)
+            )
+            np.testing.assert_allclose(
+                outputs[f"{prefix}_probs"].sum(axis=1),
+                np.ones(len(expected_labels)),
+                rtol=0,
+                atol=1e-7,
+            )
+            return expected
+
+        # TTA improves macro-F1. No test manifest exists during training, so
+        # include_test=False must complete without accessing the test split.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            case_a_models = train_case(project_root, single_view_errors=True)
+            case_a_logits_path = (
+                project_root / "artifacts" / "metrics" / "finetuned_logits.npz"
+            )
+            with np.load(case_a_logits_path) as outputs:
+                self.assertTrue(expected_npz_keys.issubset(outputs.files))
+                self.assertFalse(any(key.startswith("test_") for key in outputs.files))
+                self.assertTrue(bool(outputs["use_tta"].item()))
+                case_a_val_outputs = {
+                    key: outputs[key].copy() for key in expected_npz_keys
+                }
+                case_a_val_logits = case_a_val_outputs["val_logits"]
+                self.assertEqual(case_a_val_logits.shape, (4, 10))
+                self.assertEqual(outputs["val_labels"].tolist(), [0, 0, 0, 0])
+                self.assertEqual(outputs["val_preds"].tolist(), [0, 0, 0, 0])
+                single_logits, flipped_logits, validation_labels = expected_logits(
+                    case_a_models[0], project_root, "val.csv"
+                )
+                single_macro_f1 = f1_score(
+                    validation_labels,
+                    np.argmax(single_logits, axis=1),
+                    average="macro",
+                    labels=list(range(10)),
+                    zero_division=0,
+                )
+                tta_macro_f1 = f1_score(
+                    validation_labels,
+                    np.argmax(0.5 * (single_logits + flipped_logits), axis=1),
+                    average="macro",
+                    labels=list(range(10)),
+                    zero_division=0,
+                )
+                self.assertGreater(tta_macro_f1, single_macro_f1)
+                assert_saved_split(
+                    outputs,
+                    "val",
+                    case_a_models[0],
+                    project_root,
+                    "val.csv",
+                    use_tta=True,
+                )
+
+            case_a_checkpoint_path = (
+                project_root
+                / "artifacts"
+                / "checkpoints"
+                / "resnet50_finetuned.pt"
+            )
+            case_a_checkpoint = torch.load(case_a_checkpoint_path, map_location="cpu")
+            self.assertTrue(bool(case_a_checkpoint["use_tta"]))
+            case_a_checkpoint_bias = torch.tensor(
+                [0.31, -0.17, 0.09, -0.04, 0.02, 0.01, -0.03, 0.06, -0.08, 0.12],
+                dtype=torch.float32,
+            )
+            case_a_checkpoint["model_state_dict"]["_checkpoint_bias"] = (
+                case_a_checkpoint_bias
+            )
+            torch.save(case_a_checkpoint, case_a_checkpoint_path)
+
+            reference_models = []
+
+            def make_reference_backbone(*, weights):
+                self.assertIsNone(weights)
+                model = AsymmetricResNet(single_view_errors=True)
+                reference_models.append(model)
+                return model
+
+            with patch.object(
+                train_finetune,
+                "resnet50",
+                side_effect=make_reference_backbone,
+            ):
+                reference_model = train_finetune.build_resnet50_finetune_model(
+                    num_classes=10, pretrained=False
+                )
+            self.assertTrue(
+                torch.equal(
+                    reference_model._checkpoint_bias,
+                    torch.zeros(10, dtype=torch.float32),
+                )
+            )
+            reference_model.load_state_dict(case_a_checkpoint["model_state_dict"])
+            self.assertTrue(
+                torch.equal(reference_model._checkpoint_bias, case_a_checkpoint_bias)
+            )
+
+            def evaluate_without_test(include_test_argument):
+                loaded_models = []
+
+                def make_evaluation_model(*, weights):
+                    self.assertIsNone(weights)
+                    model = AsymmetricResNet(single_view_errors=True)
+                    loaded_models.append(model)
+                    return model
+
+                with patch.object(
+                    train_finetune,
+                    "resnet50",
+                    side_effect=make_evaluation_model,
+                ):
+                    if include_test_argument is None:
+                        train_finetune.evaluate_finetuned_checkpoint(
+                            project_root, batch_size=2, num_workers=0
+                        )
+                    else:
+                        train_finetune.evaluate_finetuned_checkpoint(
+                            project_root,
+                            batch_size=2,
+                            num_workers=0,
+                            include_test=include_test_argument,
+                        )
+                self.assertTrue(loaded_models)
+                self.assertTrue(
+                    torch.equal(
+                        loaded_models[0]._checkpoint_bias, case_a_checkpoint_bias
+                    )
+                )
+
+            self.assertFalse(
+                (project_root / "data" / "manifests" / "test_verified.csv").exists()
+            )
+            evaluate_without_test(include_test_argument=None)
+            with np.load(case_a_logits_path) as outputs:
+                self.assertFalse(any(key.startswith("test_") for key in outputs.files))
+                assert_saved_split(
+                    outputs,
+                    "val",
+                    reference_model,
+                    project_root,
+                    "val.csv",
+                    use_tta=True,
+                )
+            evaluate_without_test(include_test_argument=False)
+            with np.load(case_a_logits_path) as outputs:
+                self.assertFalse(any(key.startswith("test_") for key in outputs.files))
+                self.assertFalse(
+                    np.array_equal(outputs["val_logits"], case_a_val_logits)
+                )
+                assert_saved_split(
+                    outputs,
+                    "val",
+                    reference_model,
+                    project_root,
+                    "val.csv",
+                    use_tta=True,
+                )
+                case_a_val_outputs = {
+                    key: outputs[key].copy() for key in expected_npz_keys
+                }
+
+            test_rows = write_split(
+                project_root,
+                "test_verified",
+                ((2, "right-low"), (1, "left-low"), (0, "right-low")),
+            )
+            models_before_eval = len(case_a_models)
+            with patch.object(
+                train_finetune,
+                "resnet50",
+                side_effect=lambda *, weights: case_a_models.append(
+                    AsymmetricResNet(single_view_errors=True)
+                ) or case_a_models[-1],
+            ):
+                train_finetune.evaluate_finetuned_checkpoint(
+                    project_root, batch_size=2, num_workers=0, include_test=True
+                )
+            self.assertGreater(len(case_a_models), models_before_eval)
+            case_a_eval_model = case_a_models[-1]
+            self.assertIs(case_a_eval_model.training, False)
+            self.assertTrue(case_a_eval_model.forward_observations)
+            self.assertTrue(
+                all(
+                    training is False and inference_mode is True
+                    for training, inference_mode in case_a_eval_model.forward_observations
+                )
+            )
+            with np.load(case_a_logits_path) as outputs:
+                expected_test_keys = {
+                    "test_logits",
+                    "test_probs",
+                    "test_labels",
+                    "test_preds",
+                }
+                self.assertTrue(
+                    (expected_npz_keys | expected_test_keys).issubset(outputs.files)
+                )
+                for key, expected_value in case_a_val_outputs.items():
+                    with self.subTest(preserved_validation_output=key):
+                        np.testing.assert_array_equal(outputs[key], expected_value)
+                self.assertEqual(outputs["test_logits"].shape, (len(test_rows), 10))
+                self.assertNotEqual(len(test_rows), len(outputs["val_labels"]))
+                assert_saved_split(
+                    outputs,
+                    "test",
+                    reference_model,
+                    project_root,
+                    "test_verified.csv",
+                    use_tta=True,
+                )
+
+        # With class-zero logits dominant for either view, TTA does not improve
+        # validation macro-F1. Evaluation must then save single-view test logits.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            case_b_models = train_case(project_root, single_view_errors=False)
+            case_b_logits_path = (
+                project_root / "artifacts" / "metrics" / "finetuned_logits.npz"
+            )
+            with np.load(case_b_logits_path) as outputs:
+                self.assertTrue(expected_npz_keys.issubset(outputs.files))
+                self.assertFalse(bool(outputs["use_tta"].item()))
+                self.assertFalse(any(key.startswith("test_") for key in outputs.files))
+                case_b_val_logits = outputs["val_logits"].copy()
+                case_b_single, case_b_flipped, case_b_labels = expected_logits(
+                    case_b_models[0], project_root, "val.csv"
+                )
+                single_f1 = f1_score(
+                    case_b_labels,
+                    np.argmax(case_b_single, axis=1),
+                    average="macro",
+                    labels=list(range(10)),
+                    zero_division=0,
+                )
+                tta_f1 = f1_score(
+                    case_b_labels,
+                    np.argmax(0.5 * (case_b_single + case_b_flipped), axis=1),
+                    average="macro",
+                    labels=list(range(10)),
+                    zero_division=0,
+                )
+                self.assertLessEqual(tta_f1, single_f1)
+                self.assertEqual(case_b_val_logits.shape, (4, 10))
+
+            case_b_checkpoint_path = (
+                project_root
+                / "artifacts"
+                / "checkpoints"
+                / "resnet50_finetuned.pt"
+            )
+            case_b_checkpoint = torch.load(case_b_checkpoint_path, map_location="cpu")
+            self.assertFalse(bool(case_b_checkpoint["use_tta"]))
+            write_split(
+                project_root,
+                "test_verified",
+                ((0, "right-low"), (0, "left-low")),
+            )
+            with patch.object(
+                train_finetune,
+                "resnet50",
+                side_effect=lambda *, weights: case_b_models.append(
+                    AsymmetricResNet(single_view_errors=False)
+                ) or case_b_models[-1],
+            ):
+                train_finetune.evaluate_finetuned_checkpoint(
+                    project_root, batch_size=2, num_workers=0, include_test=True
+                )
+            case_b_eval_model = case_b_models[-1]
+            with np.load(case_b_logits_path) as outputs:
+                self.assertFalse(bool(outputs["use_tta"].item()))
+                np.testing.assert_array_equal(outputs["val_logits"], case_b_val_logits)
+                assert_saved_split(
+                    outputs,
+                    "test",
+                    case_b_eval_model,
+                    project_root,
+                    "test_verified.csv",
+                    use_tta=False,
+                )
+
+        # Missing training manifests and missing evaluation inputs must fail
+        # before model construction or checkpoint loading.
+        for missing_training_manifest in ("train.csv", "val.csv"):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                project_root = Path(temp_dir)
+                manifests_dir = project_root / "data" / "manifests"
+                manifests_dir.mkdir(parents=True)
+                present_manifest = "val.csv" if missing_training_manifest == "train.csv" else "train.csv"
+                with (manifests_dir / present_manifest).open(
+                    "w", newline="", encoding="utf-8"
+                ) as handle:
+                    writer = csv.DictWriter(handle, fieldnames=["image_path", "label_idx"])
+                    writer.writeheader()
+                with self.subTest(missing_training_manifest=missing_training_manifest):
+                    with self.assertRaises(FileNotFoundError):
+                        train_finetune.train_finetune(
+                            project_root, epochs=1, num_workers=0, pretrained=False
+                        )
+
+        def write_valid_manifest(project_root, split):
+            manifest_path = project_root / "data" / "manifests" / f"{split}.csv"
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            image_path = project_root / "data" / "images" / split / "one.jpg"
+            image_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (224, 224), color=(100, 110, 120)).save(
+                image_path, format="JPEG"
+            )
+            with manifest_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(
+                    handle, fieldnames=["image_path", "label_idx", "label_slug"]
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "image_path": str(image_path.relative_to(project_root)),
+                        "label_idx": 0,
+                        "label_slug": "class_0",
+                    }
+                )
+
+        for missing_evaluation_input in ("val.csv", "test_verified.csv", "checkpoint"):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                project_root = Path(temp_dir)
+                manifests_dir = project_root / "data" / "manifests"
+                manifests_dir.mkdir(parents=True)
+                checkpoint_path = (
+                    project_root
+                    / "artifacts"
+                    / "checkpoints"
+                    / "resnet50_finetuned.pt"
+                )
+                checkpoint_path.parent.mkdir(parents=True)
+                if missing_evaluation_input != "val.csv":
+                    write_valid_manifest(project_root, "val")
+                if missing_evaluation_input != "test_verified.csv":
+                    write_valid_manifest(project_root, "test_verified")
+                if missing_evaluation_input != "checkpoint":
+                    with patch.object(
+                        train_finetune,
+                        "resnet50",
+                        side_effect=lambda *, weights: AsymmetricResNet(
+                            single_view_errors=False
+                        ),
+                    ):
+                        valid_checkpoint_model = train_finetune.build_resnet50_finetune_model(
+                            num_classes=10, pretrained=False
+                        )
+                    torch.save(
+                        {
+                            "model_state_dict": valid_checkpoint_model.state_dict(),
+                            "use_tta": False,
+                        },
+                        checkpoint_path,
+                    )
+                with self.subTest(missing_evaluation_input=missing_evaluation_input):
+                    with self.assertRaises(FileNotFoundError):
+                        with patch.object(
+                            train_finetune,
+                            "resnet50",
+                            side_effect=lambda *, weights: AsymmetricResNet(
+                                single_view_errors=False
+                            ),
+                        ):
+                            train_finetune.evaluate_finetuned_checkpoint(
+                                project_root,
+                                batch_size=2,
+                                num_workers=0,
+                                include_test=True,
+                            )
+
+    def test_train_finetune_rejects_non_finite_loss_and_logits(self):
+        import torch
+        from torch import nn
+        from unittest.mock import Mock
+
+        class TinyResNet(nn.Module):
+            def __init__(self, *, non_finite_logits=False):
+                super().__init__()
+                self.conv1 = nn.Conv2d(3, 2, kernel_size=1, bias=False)
+                self.bn1 = nn.BatchNorm2d(2)
+                self.layer1 = nn.Identity()
+                self.layer2 = nn.Identity()
+                self.layer3 = nn.Identity()
+                self.layer4 = nn.Linear(2, 2048)
+                self.fc = nn.Linear(2048, 1000)
+                self.non_finite_logits = non_finite_logits
+
+            def forward(self, images):
+                if not self.training and self.non_finite_logits:
+                    return images.new_full((len(images), 10), float("nan"))
+                features = self.conv1(images)
+                features = self.bn1(features)
+                features = self.layer1(features)
+                features = self.layer2(features)
+                features = self.layer3(features)
+                features = torch.nn.functional.adaptive_avg_pool2d(
+                    features, (1, 1)
+                ).flatten(1)
+                return self.fc(self.layer4(features))
+
+        def make_project(root):
+            manifests_dir = root / "data" / "manifests"
+            manifests_dir.mkdir(parents=True)
+            images_dir = root / "data" / "images"
+            rows_by_split = {
+                "train": ((0, 40), (1, 90)),
+                "val": ((0, 60), (1, 120)),
+            }
+            for split, samples in rows_by_split.items():
+                split_dir = images_dir / split
+                split_dir.mkdir(parents=True)
+                rows = []
+                for index, (label, intensity) in enumerate(samples):
+                    image_path = split_dir / f"{split}-{index}.jpg"
+                    Image.new(
+                        "RGB", (32, 32), color=(intensity, 100, 160)
+                    ).save(image_path, format="JPEG")
+                    rows.append(
+                        {
+                            "image_path": str(image_path.relative_to(root)),
+                            "label_idx": label,
+                            "label_slug": f"class_{label}",
+                        }
+                    )
+                with (manifests_dir / f"{split}.csv").open(
+                    "w", newline="", encoding="utf-8"
+                ) as handle:
+                    writer = csv.DictWriter(
+                        handle, fieldnames=["image_path", "label_idx", "label_slug"]
+                    )
+                    writer.writeheader()
+                    writer.writerows(rows)
+
+        def assert_no_model_outputs(root):
+            self.assertFalse(
+                (
+                    root
+                    / "artifacts"
+                    / "checkpoints"
+                    / "resnet50_finetuned.pt"
+                ).exists()
+            )
+            self.assertFalse(
+                (root / "artifacts" / "metrics" / "finetuned_logits.npz").exists()
+            )
+
+        for failure_case in ("non_finite_loss", "non_finite_logits"):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                project_root = Path(temp_dir)
+                make_project(project_root)
+                model = TinyResNet(
+                    non_finite_logits=failure_case == "non_finite_logits"
+                )
+
+                def make_resnet50(*, weights):
+                    self.assertIsNone(weights)
+                    return model
+
+                with self.subTest(failure_case=failure_case):
+                    with patch.object(
+                        train_finetune, "resnet50", side_effect=make_resnet50
+                    ):
+                        if failure_case == "non_finite_loss":
+                            with patch.object(
+                                train_finetune,
+                                "build_optimizer",
+                                side_effect=lambda model, epochs: (
+                                    torch.optim.SGD(
+                                        [
+                                            parameter
+                                            for parameter in model.parameters()
+                                            if parameter.requires_grad
+                                        ],
+                                        lr=0.01,
+                                    ),
+                                    Mock(),
+                                    lambda logits, labels: logits.sum()
+                                    * float("nan"),
+                                ),
+                            ):
+                                with self.assertRaises(ValueError):
+                                    train_finetune.train_finetune(
+                                        project_root,
+                                        epochs=1,
+                                        batch_size=2,
+                                        num_workers=0,
+                                        pretrained=False,
+                                        include_test=False,
+                                    )
+                        else:
+                            with self.assertRaises(ValueError):
+                                train_finetune.train_finetune(
+                                    project_root,
+                                    epochs=1,
+                                    batch_size=2,
+                                    num_workers=0,
+                                    pretrained=False,
+                                    include_test=False,
+                                )
+                    assert_no_model_outputs(project_root)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            make_project(project_root)
+            model = TinyResNet()
+            with patch.object(
+                train_finetune, "resnet50", return_value=model
+            ):
+                trained_model = train_finetune.build_resnet50_finetune_model(
+                    num_classes=10, pretrained=False
+                )
+            checkpoint_path = (
+                project_root
+                / "artifacts"
+                / "checkpoints"
+                / "resnet50_finetuned.pt"
+            )
+            checkpoint_path.parent.mkdir(parents=True)
+            torch.save(
+                {
+                    "model_state_dict": trained_model.state_dict(),
+                    "use_tta": False,
+                },
+                checkpoint_path,
+            )
+            original_checkpoint_bytes = checkpoint_path.read_bytes()
+            with patch.object(
+                train_finetune,
+                "resnet50",
+                side_effect=lambda *, weights: TinyResNet(non_finite_logits=True),
+            ):
+                with self.assertRaises(ValueError):
+                    train_finetune.evaluate_finetuned_checkpoint(
+                        project_root,
+                        batch_size=2,
+                        num_workers=0,
+                        include_test=False,
+                    )
+            self.assertTrue(checkpoint_path.is_file())
+            self.assertEqual(checkpoint_path.read_bytes(), original_checkpoint_bytes)
+            self.assertFalse(
+                (project_root / "artifacts" / "metrics" / "finetuned_logits.npz").exists()
+            )
