@@ -20,6 +20,7 @@ import src.data_inat as data_inat
 import src.data_test as data_test
 import src.verify_ui as verify_ui
 import src.features as features
+import src.train_baselines as train_baselines
 from src.data_inat import (
     MANIFEST_COLUMNS,
     observer_grouped_split,
@@ -3070,3 +3071,888 @@ class TestFeatureExtraction(unittest.TestCase):
                     backbones=("color",),
                     force=True,
                 )
+
+
+class TestBaselineTraining(unittest.TestCase):
+    def test_l2_normalize_and_scaler_train_only_no_leakage(self):
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.neighbors import KNeighborsClassifier
+        from sklearn.preprocessing import StandardScaler
+
+        vectors = np.array(
+            [
+                [3.0, 4.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [-5.0, 0.0, 12.0],
+            ],
+            dtype=np.float64,
+        )
+        normalized_vectors = train_baselines.l2_normalize(vectors)
+        self.assertTrue(np.isfinite(normalized_vectors).all())
+        for row_idx in (0, 2):
+            self.assertAlmostEqual(
+                float(np.linalg.norm(normalized_vectors[row_idx])), 1.0, places=7
+            )
+        np.testing.assert_array_equal(normalized_vectors[1], np.zeros(3))
+
+        x_train = np.array(
+            [
+                [0.0, 1.0],
+                [1.0, 2.0],
+                [2.0, 3.0],
+                [3.0, 4.0],
+                [4.0, 5.0],
+                [5.0, 6.0],
+            ],
+            dtype=np.float64,
+        )
+        y_train = np.array([0, 0, 0, 1, 1, 1], dtype=np.int64)
+        x_val = np.array([[5000.0, 10000.0], [5500.0, 12000.0]])
+        y_val = np.array([0, 1], dtype=np.int64)
+
+        color_bundle = train_baselines.sweep_knn_color(
+            x_train,
+            y_train,
+            x_val,
+            y_val,
+            ks=(1, 3),
+            weights=("uniform",),
+        )
+        expected_train_scaler = StandardScaler().fit(x_train)
+        np.testing.assert_allclose(
+            color_bundle["scaler"].mean_, expected_train_scaler.mean_
+        )
+        np.testing.assert_allclose(
+            color_bundle["scaler"].scale_, expected_train_scaler.scale_
+        )
+        self.assertFalse(color_bundle["normalize"])
+
+        cosine_x_train = np.array(
+            [
+                [3.0, 4.0],
+                [12.0, 16.0],
+                [0.0, 0.0],
+                [-5.0, 0.0],
+                [-15.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        cosine_y_train = np.array([0, 0, 1, 1, 1], dtype=np.int64)
+        cosine_x_val = np.array([[20.0, 0.0], [0.0, 25.0]], dtype=np.float64)
+        cosine_y_val = np.array([0, 1], dtype=np.int64)
+        cosine_bundle = train_baselines.sweep_knn_cosine(
+            cosine_x_train,
+            cosine_y_train,
+            cosine_x_val,
+            cosine_y_val,
+            ks=(1, 3),
+            weights=("uniform",),
+        )
+        self.assertTrue(cosine_bundle["normalize"])
+        self.assertIsNone(cosine_bundle["scaler"])
+        self.assertIsInstance(cosine_bundle["model"], KNeighborsClassifier)
+        self.assertEqual(cosine_bundle["model"].metric, "cosine")
+        cosine_fit_rows = cosine_bundle["model"]._fit_X
+        nonzero_fit_rows = cosine_fit_rows[
+            np.linalg.norm(cosine_fit_rows, axis=1) > 0
+        ]
+        np.testing.assert_allclose(
+            np.linalg.norm(nonzero_fit_rows, axis=1), 1.0, atol=1e-7
+        )
+
+        linear_x_train = np.array(
+            [
+                [3.0, 4.0, 0.0],
+                [12.0, 16.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [-5.0, 0.0, 0.0],
+                [-15.0, 0.0, 0.0],
+                [0.0, 20.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        linear_y_train = np.array([0, 0, 1, 1, 1, 2], dtype=np.int64)
+        linear_x_val = np.array(
+            [[20.0, 0.0, 0.0], [0.0, 25.0, 0.0], [-9.0, 0.0, 0.0]],
+            dtype=np.float64,
+        )
+        linear_y_val = np.array([0, 2, 1], dtype=np.int64)
+        fit_inputs = []
+        original_fit = LogisticRegression.fit
+
+        def capture_fit(model, x_values, y_values, *args, **kwargs):
+            fit_inputs.append(np.array(x_values, copy=True))
+            return original_fit(model, x_values, y_values, *args, **kwargs)
+
+        with patch.object(LogisticRegression, "fit", new=capture_fit):
+            linear_bundle = train_baselines.sweep_linear_probe(
+                linear_x_train,
+                linear_y_train,
+                linear_x_val,
+                linear_y_val,
+                backbone_name="resnet50",
+                cs=(0.1, 1.0),
+            )
+        self.assertTrue(linear_bundle["normalize"])
+        self.assertIsNone(linear_bundle["scaler"])
+        self.assertIsInstance(linear_bundle["model"], LogisticRegression)
+        self.assertTrue(fit_inputs)
+        for fit_values in fit_inputs:
+            nonzero_rows = fit_values[np.linalg.norm(fit_values, axis=1) > 0]
+            np.testing.assert_allclose(
+                np.linalg.norm(nonzero_rows, axis=1), 1.0, atol=1e-7
+            )
+
+    def test_sweeps_select_best_models_and_write_val_sweeps_csv(self):
+        import joblib
+        from sklearn.metrics import accuracy_score, f1_score
+
+        rng = np.random.default_rng(123)
+        embedding_dimensions = {
+            "color": 240,
+            "resnet50": 2048,
+            "efficientnet_b0": 1280,
+        }
+
+        def make_split(
+            backbone,
+            prototypes,
+            samples_per_class,
+            *,
+            corrupt_train=False,
+            noise_basis=None,
+        ):
+            dimension = embedding_dimensions[backbone]
+            self.assertEqual(prototypes.shape, (10, dimension))
+            if backbone == "color":
+                noise_scale = 2.0
+            else:
+                noise_scale = 0.05
+
+            embeddings = []
+            labels = []
+            for class_idx in range(10):
+                if backbone == "color":
+                    noise = rng.normal(
+                        scale=noise_scale,
+                        size=(samples_per_class, dimension),
+                    ).astype(np.float32)
+                else:
+                    noise = (
+                        rng.normal(
+                            scale=noise_scale,
+                            size=(samples_per_class, 10),
+                        ).astype(np.float32)
+                        @ noise_basis.T
+                    )
+                class_features = (
+                    prototypes[class_idx]
+                    + noise
+                )
+                if corrupt_train:
+                    class_features[:3] = prototypes[class_idx] + rng.normal(
+                        scale=0.00001, size=(3, dimension)
+                    ).astype(np.float32)
+                embeddings.append(class_features)
+                labels.extend([class_idx] * samples_per_class)
+            embeddings = np.concatenate(embeddings).astype(np.float32)
+            labels = np.asarray(labels, dtype=np.int64)
+
+            if corrupt_train:
+                # Put three incorrect labels per class nearest each prototype.
+                # These local label outliers hurt 1-NN but have little impact
+                # on larger neighborhoods and linear decision boundaries.
+                for class_idx in range(10):
+                    start = class_idx * samples_per_class
+                    for offset in range(3):
+                        labels[start + offset] = (class_idx + 1) % 10
+            return embeddings, labels
+
+        def write_cache(cache_path, embeddings, labels, split):
+            paths = np.array(
+                [f"data/images/{split}/sample-{index}.jpg" for index in range(len(labels))]
+            )
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                cache_path, embeddings=embeddings, labels=labels, paths=paths
+            )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            embeddings_dir = project_root / "artifacts" / "embeddings"
+            split_data = {}
+            for backbone in embedding_dimensions:
+                dimension = embedding_dimensions[backbone]
+                noise_basis = None
+                if backbone == "color":
+                    prototypes = rng.normal(size=(10, dimension)).astype(np.float32)
+                    prototypes /= np.linalg.norm(prototypes, axis=1, keepdims=True)
+                    prototypes *= 10.0
+                else:
+                    base = rng.normal(size=dimension).astype(np.float32)
+                    base /= np.linalg.norm(base)
+                    basis_candidates = rng.normal(size=(dimension, 10)).astype(
+                        np.float32
+                    )
+                    basis_candidates -= np.outer(
+                        base, base @ basis_candidates
+                    ).astype(np.float32)
+                    noise_basis, _ = np.linalg.qr(basis_candidates)
+                    offset_scales = np.array(
+                        [1.2, 0.25, 0.6, 0.7, 0.5, 0.8, 0.4, 0.65, 0.35, 0.75],
+                        dtype=np.float32,
+                    )
+                    class_offsets = noise_basis.T[:10] * offset_scales[:, None]
+                    prototypes = base[None, :] * 10.0 + class_offsets
+                train_data = make_split(
+                    backbone,
+                    prototypes,
+                    20,
+                    corrupt_train=True,
+                    noise_basis=noise_basis,
+                )
+                val_data = make_split(
+                    backbone, prototypes, 6, noise_basis=noise_basis
+                )
+                split_data[(backbone, "train")] = train_data
+                split_data[(backbone, "val")] = val_data
+                write_cache(
+                    embeddings_dir / f"{backbone}_train.npz",
+                    *train_data,
+                    "train",
+                )
+                write_cache(
+                    embeddings_dir / f"{backbone}_val.npz",
+                    *val_data,
+                    "val",
+                )
+
+            summary = train_baselines.run_baseline_training(project_root)
+            sweep_path = project_root / "artifacts" / "metrics" / "val_sweeps.csv"
+            self.assertTrue(sweep_path.is_file())
+            with sweep_path.open(newline="", encoding="utf-8") as handle:
+                reader = csv.DictReader(handle)
+                self.assertEqual(
+                    reader.fieldnames,
+                    [
+                        "model_name",
+                        "backbone",
+                        "hyperparams",
+                        "val_top1_acc",
+                        "val_macro_f1",
+                        "is_best",
+                    ],
+                )
+                sweep_rows = list(reader)
+
+            model_names = (
+                "knn_color",
+                "knn_resnet50",
+                "linear_probe_resnet50",
+                "linear_probe_efficientnet_b0",
+            )
+            self.assertEqual(len(sweep_rows), 34)
+            for model_name in model_names:
+                with self.subTest(model_name=model_name):
+                    model_rows = [
+                        row
+                        for row in sweep_rows
+                        if row["model_name"] == model_name
+                    ]
+                    expected_count = 12 if model_name.startswith("knn_") else 5
+                    self.assertEqual(len(model_rows), expected_count)
+                    best_rows = [row for row in model_rows if row["is_best"] == "True"]
+                    self.assertEqual(len(best_rows), 1)
+                    best_row = best_rows[0]
+                    max_metric = max(
+                        (
+                            float(row["val_macro_f1"]),
+                            float(row["val_top1_acc"]),
+                        )
+                        for row in model_rows
+                    )
+                    self.assertEqual(
+                        (
+                            float(best_row["val_macro_f1"]),
+                            float(best_row["val_top1_acc"]),
+                        ),
+                        max_metric,
+                    )
+
+                    output_path = (
+                        project_root
+                        / "artifacts"
+                        / "checkpoints"
+                        / f"{model_name}_outputs.npz"
+                    )
+                    self.assertTrue(output_path.is_file())
+                    with np.load(output_path) as outputs:
+                        y_true = outputs["y_true"]
+                        y_pred = outputs["y_pred"]
+                    recomputed_acc = accuracy_score(y_true, y_pred)
+                    recomputed_f1 = f1_score(
+                        y_true,
+                        y_pred,
+                        average="macro",
+                        zero_division=0,
+                    )
+                    self.assertAlmostEqual(
+                        float(best_row["val_top1_acc"]), recomputed_acc, places=12
+                    )
+                    self.assertAlmostEqual(
+                        float(best_row["val_macro_f1"]), recomputed_f1, places=12
+                    )
+
+                    summary_model = summary["models"][model_name]
+                    self.assertAlmostEqual(
+                        float(summary_model["val_top1_acc"]), recomputed_acc, places=12
+                    )
+                    self.assertAlmostEqual(
+                        float(summary_model["val_macro_f1"]), recomputed_f1, places=12
+                    )
+
+                    if model_name.startswith("knn_"):
+                        self.assertEqual(
+                            {
+                                (
+                                    row["hyperparams"].split(",")[0],
+                                    row["hyperparams"].split(",")[-1],
+                                )
+                                for row in model_rows
+                            },
+                            {
+                                (f"k={k}", f"weights={weights}")
+                                for k in (1, 3, 5, 7, 11, 15)
+                                for weights in ("uniform", "distance")
+                            },
+                        )
+                        best_k = int(best_row["hyperparams"].split(",")[0].split("=")[1])
+                        best_weights = best_row["hyperparams"].split(",")[-1].split("=")[1]
+                        winning_bundle = joblib.load(
+                            project_root
+                            / "artifacts"
+                            / "checkpoints"
+                            / f"{model_name}.joblib"
+                        )
+                        self.assertEqual(winning_bundle["model"].n_neighbors, best_k)
+                        self.assertEqual(winning_bundle["model"].weights, best_weights)
+                        if model_name == "knn_resnet50":
+                            self.assertEqual(winning_bundle["model"].metric, "cosine")
+                        self.assertGreater(best_k, 1)
+                        best_k1_metric = max(
+                            (
+                                float(row["val_macro_f1"]),
+                                float(row["val_top1_acc"]),
+                            )
+                            for row in model_rows
+                            if row["hyperparams"].startswith("k=1,")
+                        )
+                        best_k5plus_metric = max(
+                            (
+                                float(row["val_macro_f1"]),
+                                float(row["val_top1_acc"]),
+                            )
+                            for row in model_rows
+                            if int(row["hyperparams"].split(",")[0].split("=")[1]) >= 5
+                        )
+                        self.assertLess(best_k1_metric, best_k5plus_metric)
+                    else:
+                        best_c = float(best_row["hyperparams"].split("=")[-1])
+                        winning_bundle = joblib.load(
+                            project_root
+                            / "artifacts"
+                            / "checkpoints"
+                            / f"{model_name}.joblib"
+                        )
+                        self.assertEqual(winning_bundle["model"].C, best_c)
+                        self.assertEqual(winning_bundle["model"].max_iter, 1000)
+                        self.assertEqual(
+                            {
+                                float(row["hyperparams"].split("=")[-1])
+                                for row in model_rows
+                            },
+                            {0.01, 0.1, 1.0, 10.0, 100.0},
+                        )
+                        c_values = {
+                            float(row["hyperparams"].split("=")[-1]): (
+                                float(row["val_macro_f1"]),
+                                float(row["val_top1_acc"]),
+                            )
+                            for row in model_rows
+                        }
+                        self.assertLess(c_values[0.01], max(c_values[c] for c in (1.0, 10.0, 100.0)))
+
+            best_color = max(
+                float(row["val_macro_f1"])
+                for row in sweep_rows
+                if row["model_name"] == "knn_color"
+            )
+            best_resnet = max(
+                float(row["val_macro_f1"])
+                for row in sweep_rows
+                if row["model_name"] == "knn_resnet50"
+            )
+            self.assertGreater(best_resnet, best_color)
+
+    def test_serialized_checkpoints_and_outputs_reload_cleanly(self):
+        import joblib
+
+        model_names = (
+            "knn_color",
+            "knn_resnet50",
+            "linear_probe_resnet50",
+            "linear_probe_efficientnet_b0",
+        )
+        dimensions = {"color": 240, "resnet50": 2048, "efficientnet_b0": 1280}
+        rng = np.random.default_rng(991)
+
+        def make_split(backbone, labels, prototypes, noise_scale):
+            dimension = dimensions[backbone]
+            feature_rows = []
+            for label in labels:
+                feature_rows.append(
+                    prototypes[label]
+                    + rng.normal(size=dimension).astype(np.float32) * noise_scale
+                )
+            return np.asarray(feature_rows, dtype=np.float32), np.asarray(
+                labels, dtype=np.int64
+            )
+
+        def write_cache(path, embeddings, labels, split):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            paths = np.array(
+                [f"data/images/{split}/sample-{index}.jpg" for index in range(len(labels))]
+            )
+            np.savez_compressed(
+                path, embeddings=embeddings, labels=labels, paths=paths
+            )
+            return paths
+
+        def expected_model_outputs(bundle, embeddings, *, linear):
+            model = bundle["model"]
+            scaler = bundle["scaler"]
+            model_input = scaler.transform(embeddings) if scaler is not None else embeddings
+            if bundle["normalize"]:
+                model_input = train_baselines.l2_normalize(model_input)
+
+            raw_probabilities = model.predict_proba(model_input)
+            probabilities = np.zeros((len(embeddings), 10), dtype=np.float64)
+            probabilities[:, np.asarray(model.classes_, dtype=np.int64)] = raw_probabilities
+
+            if linear:
+                raw_logits = np.asarray(model.decision_function(model_input))
+                logits = np.full(
+                    (len(embeddings), 10),
+                    train_baselines.ABSENT_CLASS_LOGIT,
+                    dtype=np.float64,
+                )
+                if raw_logits.ndim == 1:
+                    classes = np.asarray(model.classes_, dtype=np.int64)
+                    logits[:, classes[0]] = -raw_logits
+                    logits[:, classes[1]] = raw_logits
+                else:
+                    logits[:, np.asarray(model.classes_, dtype=np.int64)] = raw_logits
+            else:
+                logits = np.log(np.clip(probabilities, 1e-12, 1.0))
+            return probabilities, logits
+
+        def assert_outputs_match_bundle(
+            test_case, output_path, bundle_path, split, split_data
+        ):
+            bundle = joblib.load(bundle_path)
+            with np.load(output_path) as outputs:
+                for key in (f"{split}_logits", f"{split}_probs", f"{split}_labels", f"{split}_preds"):
+                    test_case.assertIn(key, outputs.files)
+                embeddings, labels = split_data
+                probs, logits = expected_model_outputs(
+                    bundle,
+                    embeddings,
+                    linear="linear_probe" in bundle_path.stem,
+                )
+                saved_probs = outputs[f"{split}_probs"]
+                saved_logits = outputs[f"{split}_logits"]
+                saved_labels = outputs[f"{split}_labels"]
+                saved_preds = outputs[f"{split}_preds"]
+                test_case.assertEqual(saved_probs.shape, (len(labels), 10))
+                test_case.assertEqual(saved_logits.shape, (len(labels), 10))
+                np.testing.assert_allclose(saved_probs, probs, rtol=1e-6, atol=1e-7)
+                np.testing.assert_allclose(saved_logits, logits, rtol=1e-6, atol=1e-7)
+                np.testing.assert_array_equal(saved_labels, labels)
+                np.testing.assert_array_equal(saved_preds, np.argmax(probs, axis=1))
+                np.testing.assert_allclose(saved_probs.sum(axis=1), 1.0, atol=1e-7)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            embeddings_dir = project_root / "artifacts" / "embeddings"
+            train_labels = np.repeat(np.arange(10), 8)
+            val_labels = np.repeat(np.arange(10), 3)
+            test_labels = np.repeat(np.arange(10), 2)
+            split_data = {}
+
+            for backbone, dimension in dimensions.items():
+                prototypes = np.zeros((10, dimension), dtype=np.float32)
+                for class_idx in range(10):
+                    prototypes[class_idx, class_idx] = 8.0
+                train_data = make_split(backbone, train_labels, prototypes, 0.02)
+                val_data = make_split(backbone, val_labels, prototypes, 0.02)
+                test_data = make_split(backbone, test_labels, prototypes, 0.04)
+                split_data[(backbone, "train")] = train_data
+                split_data[(backbone, "val")] = val_data
+                split_data[(backbone, "test")] = test_data
+                for split, data in (
+                    ("train", train_data),
+                    ("val", val_data),
+                    ("test", test_data),
+                ):
+                    write_cache(
+                        embeddings_dir / f"{backbone}_{split}.npz",
+                        data[0],
+                        data[1],
+                        split,
+                    )
+
+            train_baselines.run_baseline_training(project_root, include_test=False)
+            checkpoints_dir = project_root / "artifacts" / "checkpoints"
+            for model_name in model_names:
+                bundle_path = checkpoints_dir / f"{model_name}.joblib"
+                output_path = checkpoints_dir / f"{model_name}_outputs.npz"
+                self.assertTrue(bundle_path.is_file())
+                self.assertTrue(output_path.is_file())
+                with np.load(output_path) as outputs:
+                    for key in ("val_logits", "val_probs", "val_labels", "val_preds"):
+                        self.assertIn(key, outputs.files)
+                    self.assertFalse(
+                        any(key.startswith("test_") for key in outputs.files)
+                    )
+                backbone = (
+                    "color"
+                    if model_name == "knn_color"
+                    else "resnet50"
+                    if model_name in ("knn_resnet50", "linear_probe_resnet50")
+                    else "efficientnet_b0"
+                )
+                assert_outputs_match_bundle(
+                    self,
+                    output_path,
+                    bundle_path,
+                    "val",
+                    split_data[(backbone, "val")],
+                )
+
+            train_baselines.run_baseline_training(project_root, include_test=True)
+            for model_name in model_names:
+                bundle_path = checkpoints_dir / f"{model_name}.joblib"
+                output_path = checkpoints_dir / f"{model_name}_outputs.npz"
+                backbone = (
+                    "color"
+                    if model_name == "knn_color"
+                    else "resnet50"
+                    if model_name in ("knn_resnet50", "linear_probe_resnet50")
+                    else "efficientnet_b0"
+                )
+                with np.load(output_path) as outputs:
+                    for key in ("test_logits", "test_probs", "test_labels", "test_preds"):
+                        self.assertIn(key, outputs.files)
+                    self.assertEqual(len(outputs["test_labels"]), len(test_labels))
+                    np.testing.assert_array_equal(
+                        outputs["test_labels"], split_data[(backbone, "test")][1]
+                    )
+                self.assertNotEqual(len(test_labels), len(val_labels))
+                assert_outputs_match_bundle(
+                    self,
+                    output_path,
+                    bundle_path,
+                    "test",
+                    split_data[(backbone, "test")],
+                )
+
+        # A non-contiguous class subset must retain the full ten-column output
+        # convention and place scores in their original class-index columns.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            embeddings_dir = project_root / "artifacts" / "embeddings"
+            present_classes = np.array([0, 2, 5, 9], dtype=np.int64)
+            train_labels = np.repeat(present_classes, 6)
+            val_labels = np.repeat(present_classes, 2)
+            for backbone, dimension in dimensions.items():
+                prototypes = np.zeros((10, dimension), dtype=np.float32)
+                for class_idx in present_classes:
+                    prototypes[class_idx, class_idx] = 8.0
+                for split, labels, noise in (
+                    ("train", train_labels, 0.02),
+                    ("val", val_labels, 0.02),
+                ):
+                    data = make_split(backbone, labels, prototypes, noise)
+                    write_cache(
+                        embeddings_dir / f"{backbone}_{split}.npz",
+                        data[0],
+                        data[1],
+                        split,
+                    )
+
+            train_baselines.run_baseline_training(project_root)
+            absent_classes = [1, 3, 4, 6, 7, 8]
+            for model_name in model_names:
+                output_path = (
+                    project_root
+                    / "artifacts"
+                    / "checkpoints"
+                    / f"{model_name}_outputs.npz"
+                )
+                with np.load(output_path) as outputs:
+                    probabilities = outputs["val_probs"]
+                    logits = outputs["val_logits"]
+                self.assertEqual(probabilities.shape, (len(val_labels), 10))
+                self.assertEqual(logits.shape, (len(val_labels), 10))
+                np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, atol=1e-7)
+                np.testing.assert_array_equal(
+                    probabilities[:, absent_classes],
+                    np.zeros((len(val_labels), len(absent_classes))),
+                )
+                expected_absent_logit = (
+                    train_baselines.ABSENT_CLASS_LOGIT
+                    if model_name.startswith("linear_probe_")
+                    else float(np.log(1e-12))
+                )
+                np.testing.assert_allclose(
+                    logits[:, absent_classes],
+                    np.full(
+                        (len(val_labels), len(absent_classes)),
+                        expected_absent_logit,
+                    ),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                self.assertTrue(
+                    set(np.argmax(logits, axis=1).tolist()).issubset(
+                        set(present_classes.tolist())
+                    )
+                )
+
+        for missing_split in ("train", "val"):
+            with tempfile.TemporaryDirectory() as temp_dir:
+                project_root = Path(temp_dir)
+                embeddings_dir = project_root / "artifacts" / "embeddings"
+                existing_split = "val" if missing_split == "train" else "train"
+                dimension = dimensions["color"]
+                embeddings = np.ones((10, dimension), dtype=np.float32)
+                labels = np.repeat(np.arange(10), 1).astype(np.int64)
+                write_cache(
+                    embeddings_dir / f"color_{existing_split}.npz",
+                    embeddings,
+                    labels,
+                    existing_split,
+                )
+                with self.subTest(missing_required_split=missing_split):
+                    with self.assertRaises(FileNotFoundError):
+                        train_baselines.run_baseline_training(project_root)
+
+    # Shared cache setup for focused malformed-cache and write-failure tests.
+    def _write_baseline_training_fixture(self, project_root):
+        dimensions = {"color": 240, "resnet50": 2048, "efficientnet_b0": 1280}
+        embeddings_dir = project_root / "artifacts" / "embeddings"
+        train_labels = np.repeat(np.arange(10, dtype=np.int64), 2)
+        val_labels = np.arange(10, dtype=np.int64)
+
+        def features_for(labels, dimension):
+            embeddings = np.zeros((len(labels), dimension), dtype=np.float32)
+            embeddings[np.arange(len(labels)), labels] = 8.0
+            return embeddings
+
+        for backbone, dimension in dimensions.items():
+            for split, labels in (("train", train_labels), ("val", val_labels)):
+                cache_path = embeddings_dir / f"{backbone}_{split}.npz"
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    cache_path,
+                    embeddings=features_for(labels, dimension),
+                    labels=labels,
+                    paths=np.asarray([f"{split}-{index}.jpg" for index in range(len(labels))]),
+                )
+
+    # Catches absent-class zero logits winning when all present scores are negative.
+    def test_extract_logits_and_probs_does_not_select_absent_classes_for_negative_scores(self):
+        from unittest.mock import Mock
+
+        model = Mock()
+        model.classes_ = np.array([2, 5, 9])
+        model.predict_proba.return_value = np.array([[0.1, 0.7, 0.2]])
+        model.decision_function.return_value = np.array([[-5.0, -1.0, -3.0]])
+
+        logits, probs, _ = train_baselines.extract_logits_and_probs(
+            model, np.zeros((1, 2)), is_linear=True
+        )
+
+        absent_classes = [0, 1, 3, 4, 6, 7, 8]
+        np.testing.assert_array_equal(
+            logits[:, absent_classes],
+            np.full(
+                (1, len(absent_classes)), train_baselines.ABSENT_CLASS_LOGIT
+            ),
+        )
+        np.testing.assert_array_equal(
+            probs[:, absent_classes], np.zeros((1, len(absent_classes)))
+        )
+        self.assertEqual(np.argmax(logits, axis=1).tolist(), [5])
+
+    # Catches malformed cache contents accepted without a path-specific error.
+    def test_malformed_embedding_caches_raise_value_error_with_cache_path(self):
+        malformed_cases = (
+            "missing_embeddings",
+            "missing_labels",
+            "truncated_archive",
+            "non_numeric_embeddings",
+            "non_numeric_labels",
+            "malformed_embedding_dims",
+            "malformed_label_dims",
+            "row_count_mismatch",
+            "non_finite_embedding",
+            "fractional_label",
+            "negative_label",
+            "out_of_range_label",
+        )
+        for malformed_case in malformed_cases:
+            with self.subTest(malformed_case=malformed_case):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    project_root = Path(temp_dir)
+                    self._write_baseline_training_fixture(project_root)
+                    cache_path = (
+                        project_root
+                        / "artifacts"
+                        / "embeddings"
+                        / "color_train.npz"
+                    )
+                    with np.load(cache_path) as cache:
+                        embeddings = cache["embeddings"].copy()
+                        labels = cache["labels"].copy()
+                        paths = cache["paths"].copy()
+
+                    if malformed_case == "truncated_archive":
+                        raw = cache_path.read_bytes()
+                        cache_path.write_bytes(
+                            raw[: max(16, len(raw) // 2)]
+                        )
+                    elif malformed_case == "missing_embeddings":
+                        np.savez_compressed(cache_path, labels=labels, paths=paths)
+                    elif malformed_case == "missing_labels":
+                        np.savez_compressed(
+                            cache_path, embeddings=embeddings, paths=paths
+                        )
+                    elif malformed_case == "non_numeric_embeddings":
+                        embeddings = np.full(
+                            (len(labels), 240), "bad", dtype=str
+                        )
+                        np.savez_compressed(
+                            cache_path,
+                            embeddings=embeddings,
+                            labels=labels,
+                            paths=paths,
+                        )
+                    elif malformed_case == "non_numeric_labels":
+                        labels = np.full(len(labels), "bad", dtype=str)
+                        np.savez_compressed(
+                            cache_path,
+                            embeddings=embeddings,
+                            labels=labels,
+                            paths=paths,
+                        )
+                    elif malformed_case == "malformed_embedding_dims":
+                        embeddings = np.ones((len(labels),), dtype=np.float32)
+                        np.savez_compressed(
+                            cache_path,
+                            embeddings=embeddings,
+                            labels=labels,
+                            paths=paths,
+                        )
+                    elif malformed_case == "malformed_label_dims":
+                        labels = labels[:, None]
+                        np.savez_compressed(
+                            cache_path,
+                            embeddings=embeddings,
+                            labels=labels,
+                            paths=paths,
+                        )
+                    elif malformed_case == "row_count_mismatch":
+                        labels = labels[:-1]
+                        np.savez_compressed(
+                            cache_path,
+                            embeddings=embeddings,
+                            labels=labels,
+                            paths=paths,
+                        )
+                    elif malformed_case == "non_finite_embedding":
+                        embeddings[0, 0] = np.nan
+                        np.savez_compressed(
+                            cache_path,
+                            embeddings=embeddings,
+                            labels=labels,
+                            paths=paths,
+                        )
+                    elif malformed_case == "fractional_label":
+                        labels = labels.astype(np.float64)
+                        labels[0] = 1.5
+                        np.savez_compressed(
+                            cache_path,
+                            embeddings=embeddings,
+                            labels=labels,
+                            paths=paths,
+                        )
+                    else:
+                        labels = labels.copy()
+                        labels[0] = -1 if malformed_case == "negative_label" else 10
+                        np.savez_compressed(
+                            cache_path,
+                            embeddings=embeddings,
+                            labels=labels,
+                            paths=paths,
+                        )
+
+                    with self.assertRaises(ValueError) as ctx:
+                        train_baselines.run_baseline_training(project_root)
+                    self.assertIn(str(cache_path), str(ctx.exception))
+
+    # Catches partial serialization overwriting a valid model or leaving temp files.
+    def test_joblib_write_failure_preserves_existing_checkpoint(self):
+        import joblib
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            self._write_baseline_training_fixture(project_root)
+            train_baselines.run_baseline_training(project_root)
+
+            checkpoints_dir = project_root / "artifacts" / "checkpoints"
+            checkpoint_path = checkpoints_dir / "knn_color.joblib"
+            original_bytes = checkpoint_path.read_bytes()
+
+            def write_partial_then_fail(_bundle, target_path):
+                Path(target_path).write_bytes(b"partial checkpoint data")
+                raise RuntimeError("disk full")
+
+            with patch.object(joblib, "dump", side_effect=write_partial_then_fail):
+                with self.assertRaisesRegex(RuntimeError, "disk full"):
+                    train_baselines.run_baseline_training(project_root)
+
+            self.assertEqual(checkpoint_path.read_bytes(), original_bytes)
+            self.assertEqual(list(checkpoints_dir.glob("*.tmp")), [])
+
+    # Catches partial serialization overwriting valid outputs or leaving temp files.
+    def test_outputs_write_failure_preserves_existing_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            self._write_baseline_training_fixture(project_root)
+            train_baselines.run_baseline_training(project_root)
+
+            checkpoints_dir = project_root / "artifacts" / "checkpoints"
+            output_path = checkpoints_dir / "knn_color_outputs.npz"
+            original_bytes = output_path.read_bytes()
+
+            def write_partial_then_fail(handle, **_arrays):
+                handle.write(b"partial output data")
+                raise RuntimeError("disk full")
+
+            with patch("src.train_baselines.np.savez_compressed", side_effect=write_partial_then_fail):
+                with self.assertRaisesRegex(RuntimeError, "disk full"):
+                    train_baselines.run_baseline_training(project_root)
+
+            self.assertEqual(output_path.read_bytes(), original_bytes)
+            self.assertEqual(list(checkpoints_dir.glob("*.tmp")), [])
