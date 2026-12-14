@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 
 from PIL import Image
 
+import app.demo_server as demo_server
 import src.data_inat as data_inat
 import src.data_test as data_test
 import src.verify_ui as verify_ui
@@ -6493,3 +6494,701 @@ class TestCalibrationAndEvaluation(unittest.TestCase):
                 len(figure_names),
                 "Each evaluation figure must be distinct, not a copied placeholder",
             )
+
+
+class TestDemoServer(unittest.TestCase):
+    def test_demo_predictor_inference_calibration_tta_and_abstention(self):
+        import torch
+        from torch import nn
+
+        class AsymmetricResNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv1 = nn.Identity()
+                self.bn1 = nn.Identity()
+                self.layer1 = nn.Identity()
+                self.layer2 = nn.Identity()
+                self.layer3 = nn.Identity()
+                self.layer4 = nn.Identity()
+                self.fc = nn.Linear(2048, 1000)
+                self.active_predictor = None
+                self.forward_checks = []
+
+            def forward(self, images):
+                if self.active_predictor is not None:
+                    self.forward_checks.append(
+                        (
+                            self.active_predictor.lock.locked(),
+                            torch.is_inference_mode_enabled(),
+                        )
+                    )
+                features = images.new_zeros((images.shape[0], 2048))
+                left_mean = images[:, 0, :, :112].mean(dim=(1, 2))
+                right_mean = images[:, 0, :, 112:].mean(dim=(1, 2))
+                features[:, 0] = left_mean - right_mean
+                return self.fc(features)
+
+        def softmax(logits):
+            shifted = logits - np.max(logits)
+            exponentials = np.exp(shifted)
+            return exponentials / exponentials.sum()
+
+        image = Image.new("RGB", (224, 224))
+        pixels = image.load()
+        for y in range(224):
+            for x in range(224):
+                pixels[x, y] = (240, 24, 12) if x < 112 else (12, 24, 240)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            checkpoints_dir = project_root / "artifacts" / "checkpoints"
+            checkpoints_dir.mkdir(parents=True)
+            checkpoint_path = checkpoints_dir / "resnet50_finetuned.pt"
+            (checkpoints_dir / "calibration.json").write_text(
+                json.dumps(
+                    {
+                        "model_name": "finetuned_resnet50",
+                        "temperature": 2.0,
+                        "threshold": 0.99,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def make_resnet50(*, weights):
+                self.assertIsNone(weights)
+                return AsymmetricResNet()
+
+            with patch.object(train_finetune, "resnet50", side_effect=make_resnet50):
+                checkpoint_model = train_finetune.build_resnet50_finetune_model(
+                    num_classes=10, pretrained=False
+                )
+
+            classifier = checkpoint_model.fc[-1]
+            with torch.no_grad():
+                classifier.weight.zero_()
+                classifier.weight[:, 0] = torch.tensor(
+                    [0.30, -0.25, 0.12, 0.08, -0.08, 0.15, 0.04, -0.03, 0.02, -0.01]
+                )
+                classifier.bias.copy_(
+                    torch.tensor([2.0, 1.5, 1.2, 0.9, 0.6, 0.3, 0.0, -0.2, -0.4, -0.6])
+                )
+
+            checkpoint_state = checkpoint_model.state_dict()
+            loaded_models = []
+
+            def load_predictor(*, use_tta):
+                torch.save(
+                    {"model_state_dict": checkpoint_state, "use_tta": use_tta},
+                    checkpoint_path,
+                )
+
+                def make_loaded_resnet50(*, weights):
+                    self.assertIsNone(weights)
+                    model = AsymmetricResNet()
+                    loaded_models.append(model)
+                    return model
+
+                with patch.object(
+                    train_finetune, "resnet50", side_effect=make_loaded_resnet50
+                ):
+                    predictor = demo_server.load_demo_predictor(project_root)
+                return predictor, loaded_models[-1]
+
+            transformed_image = train_finetune.get_eval_transforms()(image)
+
+            def assert_prediction_matches_reference(predictor, model, *, use_tta):
+                model.eval()
+                with torch.inference_mode():
+                    original_logits = model(transformed_image.unsqueeze(0))[0].cpu().numpy()
+                    if use_tta:
+                        flipped_logits = model(
+                            torch.flip(transformed_image, dims=(2,)).unsqueeze(0)
+                        )[0].cpu().numpy()
+                        self.assertFalse(
+                            np.allclose(original_logits, flipped_logits, rtol=1e-6)
+                        )
+                        expected_logits = (original_logits + flipped_logits) / 2.0
+                    else:
+                        expected_logits = original_logits
+                self.assertGreaterEqual(np.count_nonzero(expected_logits), 4)
+                expected_probabilities = softmax(expected_logits / 2.0)
+                self.assertGreater(np.count_nonzero(expected_probabilities), 3)
+                model.active_predictor = predictor
+                model.forward_checks.clear()
+                result = demo_server.predict_image(predictor, image)
+                expected_forward_count = 2 if use_tta else 1
+                self.assertEqual(len(model.forward_checks), expected_forward_count)
+                self.assertTrue(
+                    all(lock_held for lock_held, _ in model.forward_checks)
+                )
+                self.assertTrue(
+                    all(
+                        inference_mode_enabled
+                        for _, inference_mode_enabled in model.forward_checks
+                    )
+                )
+                model.active_predictor = None
+
+                self.assertEqual(len(result["probabilities"]), 10)
+                self.assertTrue(
+                    math.isclose(
+                        sum(result["probabilities"]), 1.0, abs_tol=1e-5
+                    )
+                )
+                np.testing.assert_allclose(
+                    result["probabilities"], expected_probabilities, rtol=1e-6, atol=1e-7
+                )
+                ranked_indices = np.argsort(expected_probabilities)[::-1][:3]
+                self.assertEqual(
+                    [candidate["label_idx"] for candidate in result["top3"]],
+                    ranked_indices.tolist(),
+                )
+                self.assertLess(
+                    sum(candidate["confidence"] for candidate in result["top3"]),
+                    1.0,
+                )
+                expected_fields = (
+                    "label_idx",
+                    "slug",
+                    "display_name",
+                    "scientific_name",
+                    "confidence",
+                    "wikipedia_url",
+                )
+                for rank, (candidate, label_idx) in enumerate(
+                    zip(result["top3"], ranked_indices)
+                ):
+                    insect_class = CLASSES[int(label_idx)]
+                    with self.subTest(use_tta=use_tta, rank=rank):
+                        for field in expected_fields:
+                            self.assertIn(field, candidate)
+                        self.assertEqual(candidate["label_idx"], insect_class.idx)
+                        self.assertEqual(candidate["slug"], insect_class.slug)
+                        self.assertEqual(
+                            candidate["display_name"], insect_class.display_name
+                        )
+                        self.assertEqual(
+                            candidate["scientific_name"],
+                            insect_class.scientific_name,
+                        )
+                        self.assertEqual(
+                            candidate["wikipedia_url"], insect_class.wikipedia_url
+                        )
+                        self.assertAlmostEqual(
+                            candidate["confidence"],
+                            float(expected_probabilities[int(label_idx)]),
+                            places=7,
+                        )
+                self.assertEqual(result["top1"], result["top3"][0])
+                self.assertIsInstance(result["abstain"], bool)
+                return result, expected_probabilities
+
+            tta_predictor, tta_model = load_predictor(use_tta=True)
+            tta_result, tta_probabilities = assert_prediction_matches_reference(
+                tta_predictor, tta_model, use_tta=True
+            )
+            unaugmented_predictor, unaugmented_model = load_predictor(use_tta=False)
+            _, unaugmented_probabilities = (
+                assert_prediction_matches_reference(
+                    unaugmented_predictor, unaugmented_model, use_tta=False
+                )
+            )
+            self.assertFalse(
+                np.allclose(tta_probabilities, unaugmented_probabilities, rtol=1e-6)
+            )
+
+            tta_predictor.threshold = tta_result["top1"]["confidence"] + 1e-6
+            above_threshold = demo_server.predict_image(tta_predictor, image)
+            self.assertIs(above_threshold["abstain"], True)
+            self.assertTrue(above_threshold["abstention_message"])
+
+            tta_predictor.threshold = tta_result["top1"]["confidence"]
+            at_threshold = demo_server.predict_image(tta_predictor, image)
+            self.assertEqual(
+                at_threshold["top1"]["confidence"], tta_predictor.threshold
+            )
+            self.assertIs(at_threshold["abstain"], False)
+
+    def test_demo_http_server_serves_ui_samples_and_predict_json(self):
+        import torch
+        from html.parser import HTMLParser
+        from torch import nn
+
+        class DemoResNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv1 = nn.Identity()
+                self.bn1 = nn.Identity()
+                self.layer1 = nn.Identity()
+                self.layer2 = nn.Identity()
+                self.layer3 = nn.Identity()
+                self.layer4 = nn.Identity()
+                self.fc = nn.Linear(2048, 1000)
+
+            def forward(self, images):
+                features = images.new_zeros((images.shape[0], 2048))
+                features[:, 0] = images[:, 0].mean(dim=(1, 2))
+                return self.fc(features)
+
+        class SampleButtonParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.sample_buttons = 0
+                self._button_depth = 0
+                self._button_is_sample = False
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "button":
+                    self._button_depth += 1
+                    self._button_is_sample = any(
+                        "sample" in f"{name} {value}".casefold()
+                        for name, value in attrs
+                    )
+
+            def handle_data(self, data):
+                if self._button_depth and "sample" in data.casefold():
+                    self._button_is_sample = True
+
+            def handle_endtag(self, tag):
+                if tag == "button" and self._button_depth:
+                    if self._button_is_sample:
+                        self.sample_buttons += 1
+                    self._button_depth -= 1
+                    if not self._button_depth:
+                        self._button_is_sample = False
+
+        parsed_args = demo_server._build_arg_parser().parse_args([])
+        self.assertEqual(parsed_args.host, "127.0.0.1")
+        self.assertEqual(parsed_args.port, 8000)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            checkpoints_dir = project_root / "artifacts" / "checkpoints"
+            manifests_dir = project_root / "data" / "manifests"
+            checkpoints_dir.mkdir(parents=True)
+            manifests_dir.mkdir(parents=True)
+            (checkpoints_dir / "calibration.json").write_text(
+                json.dumps(
+                    {
+                        "model_name": "finetuned_resnet50",
+                        "temperature": 1.7,
+                        "threshold": 0.1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            model_load_calls = []
+
+            def make_resnet50(*, weights):
+                self.assertIsNone(weights)
+                model_load_calls.append(weights)
+                return DemoResNet()
+
+            with patch.object(train_finetune, "resnet50", side_effect=make_resnet50):
+                checkpoint_model = train_finetune.build_resnet50_finetune_model(
+                    num_classes=10, pretrained=False
+                )
+            model_load_calls.clear()
+            with torch.no_grad():
+                checkpoint_model.fc[-1].weight.zero_()
+                checkpoint_model.fc[-1].bias.copy_(
+                    torch.tensor([2.0, 1.5, 1.0, 0.5, 0.0, -0.5, -1.0, -1.5, -2.0, -2.5])
+                )
+            torch.save(
+                {
+                    "model_state_dict": checkpoint_model.state_dict(),
+                    "use_tta": False,
+                },
+                checkpoints_dir / "resnet50_finetuned.pt",
+            )
+
+            sample_rows = []
+            sample_bytes = []
+            image_dir = project_root / "data" / "images" / "verified"
+            image_dir.mkdir(parents=True)
+            for index, insect_class in enumerate(CLASSES[:3]):
+                sample_path = image_dir / f"sample-{index}.jpg"
+                sample_image = Image.new(
+                    "RGB",
+                    (48, 36),
+                    color=(30 + 70 * index, 80 + 45 * index, 200 - 55 * index),
+                )
+                sample_image.save(sample_path, format="JPEG", quality=91)
+                sample_bytes.append(sample_path.read_bytes())
+                sample_rows.append(
+                    {
+                        "image_path": str(sample_path.relative_to(project_root)),
+                        "label_idx": str(insect_class.idx),
+                        "label_slug": insect_class.slug,
+                    }
+                )
+            with (manifests_dir / "test_verified.csv").open(
+                "w", newline="", encoding="utf-8"
+            ) as handle:
+                writer = csv.DictWriter(
+                    handle, fieldnames=["image_path", "label_idx", "label_slug"]
+                )
+                writer.writeheader()
+                writer.writerows(sample_rows)
+
+            with patch.object(
+                train_finetune, "resnet50", side_effect=make_resnet50
+            ):
+                server, predictor = demo_server.create_demo_server(
+                    project_root, host="127.0.0.1", port=0
+                )
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                host, port = server.server_address[:2]
+                base_url = f"http://{host}:{port}"
+                try:
+                    with urlopen(f"{base_url}/") as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertIn(
+                            "text/html", response.headers.get("Content-Type", "")
+                        )
+                        page = response.read().decode("utf-8")
+
+                    page_lower = page.casefold()
+                    self.assertIn("drag", page_lower)
+                    self.assertIn("drop", page_lower)
+                    self.assertRegex(page_lower, r"<input\b[^>]*type=[\"']file")
+                    self.assertRegex(page_lower, r"<img\b[^>]*>")
+                    self.assertIn("abortcontroller", page_lower)
+                    self.assertIn("activerequestid", page_lower)
+                    self.assertIn("clearprediction", page_lower)
+                    for ui_feature in (
+                        "preview",
+                        "scientific",
+                        "confidence",
+                        "abstain",
+                        "top-3",
+                        "wikipedia",
+                    ):
+                        with self.subTest(ui_feature=ui_feature):
+                            self.assertIn(ui_feature, page_lower)
+                    sample_button_parser = SampleButtonParser()
+                    sample_button_parser.feed(page)
+                    self.assertEqual(sample_button_parser.sample_buttons, 3)
+
+                    with urlopen(f"{base_url}/api/health") as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertIn(
+                            "application/json",
+                            response.headers.get("Content-Type", ""),
+                        )
+                        health = json.loads(response.read().decode("utf-8"))
+                    self.assertEqual(health["status"], "ok")
+                    self.assertEqual(health["model_name"], "finetuned_resnet50")
+                    self.assertEqual(health["temperature"], 1.7)
+                    self.assertEqual(health["threshold"], 0.1)
+                    self.assertEqual(health["max_upload_bytes"], demo_server.MAX_UPLOAD_BYTES)
+                    self.assertEqual(len(health["samples"]), 3)
+
+                    for index, expected_bytes in enumerate(sample_bytes):
+                        with self.subTest(sample_index=index):
+                            with urlopen(f"{base_url}/api/sample/{index}") as response:
+                                self.assertEqual(response.status, 200)
+                                self.assertIn(
+                                    "image/jpeg",
+                                    response.headers.get("Content-Type", ""),
+                                )
+                                self.assertEqual(response.read(), expected_bytes)
+
+                    def assert_prediction_response(response):
+                        self.assertEqual(response.status, 200)
+                        self.assertIn(
+                            "application/json",
+                            response.headers.get("Content-Type", ""),
+                        )
+                        result = json.loads(response.read().decode("utf-8"))
+                        self.assertEqual(result["model_name"], "finetuned_resnet50")
+                        self.assertEqual(result["temperature"], 1.7)
+                        self.assertEqual(result["threshold"], 0.1)
+                        self.assertEqual(len(result["probabilities"]), 10)
+                        self.assertTrue(
+                            math.isclose(
+                                sum(result["probabilities"]), 1.0, abs_tol=1e-5
+                            )
+                        )
+                        self.assertIsInstance(result["abstain"], bool)
+                        self.assertGreaterEqual(result["latency_ms"], 0)
+                        for prediction in (result["top1"], *result["top3"]):
+                            for field in (
+                                "label_idx",
+                                "slug",
+                                "display_name",
+                                "scientific_name",
+                                "confidence",
+                                "wikipedia_url",
+                            ):
+                                self.assertIn(field, prediction)
+                        self.assertEqual(len(result["top3"]), 3)
+                        return result
+
+                    upload_image = Image.new("RGB", (40, 40), color=(170, 45, 80))
+                    upload_buffer = BytesIO()
+                    upload_image.save(upload_buffer, format="JPEG")
+                    upload_bytes = upload_buffer.getvalue()
+                    boundary = "----DemoServerTestBoundary"
+                    multipart_body = (
+                        f"--{boundary}\r\n"
+                        'Content-Disposition: form-data; name="file"; filename="upload.jpg"\r\n'
+                        "Content-Type: image/jpeg\r\n\r\n"
+                    ).encode("ascii") + upload_bytes + f"\r\n--{boundary}--\r\n".encode(
+                        "ascii"
+                    )
+                    multipart_request = Request(
+                        f"{base_url}/api/predict",
+                        data=multipart_body,
+                        headers={
+                            "Content-Type": f"multipart/form-data; boundary={boundary}"
+                        },
+                        method="POST",
+                    )
+                    with urlopen(multipart_request) as response:
+                        multipart_result = assert_prediction_response(response)
+
+                    sample_request = Request(
+                        f"{base_url}/api/predict",
+                        data=json.dumps({"sample_idx": 0}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(sample_request) as response:
+                        sample_result = assert_prediction_response(response)
+                    self.assertEqual(
+                        multipart_result["model_name"], sample_result["model_name"]
+                    )
+                    self.assertEqual(len(model_load_calls), 1)
+                    self.assertIsNotNone(predictor)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join()
+
+    def test_demo_http_server_rejects_invalid_uploads_and_traversal(self):
+        import torch
+        from torch import nn
+
+        class DemoResNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv1 = nn.Identity()
+                self.bn1 = nn.Identity()
+                self.layer1 = nn.Identity()
+                self.layer2 = nn.Identity()
+                self.layer3 = nn.Identity()
+                self.layer4 = nn.Identity()
+                self.fc = nn.Linear(2048, 1000)
+
+            def forward(self, images):
+                features = images.new_zeros((images.shape[0], 2048))
+                features[:, 0] = images[:, 0].mean(dim=(1, 2))
+                return self.fc(features)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir)
+            checkpoints_dir = project_root / "artifacts" / "checkpoints"
+            manifests_dir = project_root / "data" / "manifests"
+            checkpoints_dir.mkdir(parents=True)
+            manifests_dir.mkdir(parents=True)
+            (checkpoints_dir / "calibration.json").write_text(
+                json.dumps(
+                    {
+                        "model_name": "finetuned_resnet50",
+                        "temperature": 1.5,
+                        "threshold": 0.2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(
+                train_finetune, "resnet50", side_effect=lambda *, weights: DemoResNet()
+            ):
+                checkpoint_model = train_finetune.build_resnet50_finetune_model(
+                    num_classes=10, pretrained=False
+                )
+            torch.save(
+                {
+                    "model_state_dict": checkpoint_model.state_dict(),
+                    "use_tta": False,
+                },
+                checkpoints_dir / "resnet50_finetuned.pt",
+            )
+
+            samples_dir = project_root / "data" / "images" / "verified"
+            samples_dir.mkdir(parents=True)
+            sample_path = samples_dir / "sample.jpg"
+            Image.new("RGB", (40, 30), color=(100, 150, 200)).save(
+                sample_path, format="JPEG"
+            )
+            with (manifests_dir / "test_verified.csv").open(
+                "w", newline="", encoding="utf-8"
+            ) as handle:
+                writer = csv.DictWriter(
+                    handle, fieldnames=["image_path", "label_idx", "label_slug"]
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "image_path": str(sample_path.relative_to(project_root)),
+                        "label_idx": str(CLASSES[0].idx),
+                        "label_slug": CLASSES[0].slug,
+                    }
+                )
+
+            secret_path = project_root / "secret.txt"
+            secret_content = "SAMPLE-TRAVERSAL-SENTINEL-DO-NOT-READ"
+            secret_path.write_text(secret_content, encoding="utf-8")
+            predict_calls = []
+            real_predict_image = demo_server.predict_image
+            valid_jpeg = BytesIO()
+            Image.new("RGB", (1, 1), color=(90, 130, 170)).save(
+                valid_jpeg, format="JPEG", quality=10, optimize=True
+            )
+            valid_jpeg_bytes = valid_jpeg.getvalue()
+
+            def counted_predict_image(predictor, image):
+                predict_calls.append(image.size)
+                return real_predict_image(predictor, image)
+
+            with (
+                patch.object(
+                    train_finetune,
+                    "resnet50",
+                    side_effect=lambda *, weights: DemoResNet(),
+                ),
+                patch.object(
+                    demo_server, "predict_image", side_effect=counted_predict_image
+                ),
+            ):
+                server, _ = demo_server.create_demo_server(
+                    project_root,
+                    host="127.0.0.1",
+                    port=0,
+                    max_upload_bytes=512,
+                )
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                port = server.server_address[1]
+                try:
+                    rejected_posts = (
+                        ("empty body", b"", "application/octet-stream", 400),
+                        (
+                            "malformed multipart",
+                            b"--broken-boundary\r\nnot a valid part",
+                            "multipart/form-data; boundary=broken-boundary",
+                            400,
+                        ),
+                        (
+                            "valid JPEG with invalid multipart closing framing",
+                            (
+                                b"--test-boundary\r\n"
+                                b'Content-Disposition: form-data; name="file"; '
+                                b'filename="valid.jpg"\r\n'
+                                b"Content-Type: image/jpeg\r\n\r\n"
+                                + valid_jpeg_bytes
+                                + b"\r\n--test-boundary--trailing-garbage"
+                            ),
+                            "multipart/form-data; boundary=test-boundary",
+                            400,
+                        ),
+                        (
+                            "valid jpeg followed by part missing disposition",
+                            (
+                                b"--test-boundary\r\n"
+                                b'Content-Disposition: form-data; name="file"; '
+                                b'filename="valid.jpg"\r\n'
+                                b"Content-Type: image/jpeg\r\n\r\n"
+                                + valid_jpeg_bytes
+                                + b"\r\n--test-boundary\r\n"
+                                b"Content-Type: text/plain\r\n\r\n"
+                                b"second part without disposition\r\n"
+                                b"--test-boundary--\r\n"
+                            ),
+                            "multipart/form-data; boundary=test-boundary",
+                            400,
+                        ),
+                        (
+                            "corrupt image",
+                            b"this is not a decodable image payload",
+                            "application/octet-stream",
+                            400,
+                        ),
+                        (
+                            "oversized request",
+                            b"x" * 513,
+                            "application/octet-stream",
+                            413,
+                        ),
+                    )
+                    malformed_jpeg_body = rejected_posts[2][1]
+                    self.assertLessEqual(len(malformed_jpeg_body), 512)
+                    missing_disposition_body = rejected_posts[3][1]
+                    self.assertLessEqual(len(missing_disposition_body), 512)
+                    for name, body, content_type, expected_status in rejected_posts:
+                        request = Request(
+                            f"http://127.0.0.1:{port}/api/predict",
+                            data=body,
+                            headers={"Content-Type": content_type},
+                            method="POST",
+                        )
+                        with self.subTest(rejected_post=name):
+                            try:
+                                urlopen(request)
+                            except HTTPError as error:
+                                self.assertEqual(error.code, expected_status)
+                                self.assertIn(
+                                    "application/json",
+                                    error.headers.get("Content-Type", ""),
+                                )
+                                error_body = error.read().decode(
+                                    "utf-8", errors="replace"
+                                )
+                                self.assertNotIn(secret_content, error_body)
+                                self.assertTrue(
+                                    json.loads(error_body).get("error")
+                                )
+                            else:
+                                self.fail(
+                                    f"Expected {expected_status} for {name}"
+                                )
+
+                    traversal_paths = (
+                        ("unknown index", "/api/sample/999", {404}),
+                        (
+                            "raw traversal",
+                            "/api/sample/../../secret.txt",
+                            {400, 404},
+                        ),
+                        (
+                            "encoded traversal",
+                            "/api/sample/%2e%2e%2fsecret.txt",
+                            {400, 404},
+                        ),
+                    )
+                    for name, path, expected_statuses in traversal_paths:
+                        request = Request(f"http://127.0.0.1:{port}{path}")
+                        with self.subTest(traversal=name):
+                            try:
+                                urlopen(request)
+                            except HTTPError as error:
+                                self.assertIn(error.code, expected_statuses)
+                                response_body = error.read().decode(
+                                    "utf-8", errors="replace"
+                                )
+                                self.assertNotIn(secret_content, response_body)
+                            else:
+                                self.fail(
+                                    f"Expected traversal request {name} to be rejected"
+                                )
+
+                    self.assertEqual(predict_calls, [])
+                    self.assertEqual(secret_path.read_text(encoding="utf-8"), secret_content)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join()
