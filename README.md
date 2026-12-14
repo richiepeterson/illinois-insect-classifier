@@ -86,15 +86,22 @@ python -m src.verify_ui --project-root . --host 127.0.0.1 --port 8765
 # 4. Extract color, ResNet-50, and EfficientNet-B0 features
 python -m src.features --project-root .
 
-# 5. Train & sweep kNN and linear-probe baselines on validation
+# 5. Train & sweep kNN and linear-probe baselines strictly on validation
 python -m src.train_baselines --project-root .
 
-# 6. Partially fine-tune ResNet-50 (7 epochs, layer4 + fc) and compute 2-view TTA logits
+# 6. Partially fine-tune ResNet-50 (7 epochs, layer4 + fc) and compute 2-view TTA val logits
 python -m src.train_finetune --project-root .
 
-# 7. Fit temperature T and abstention threshold tau* on validation logits
+# 7. Fit temperature T and abstention threshold tau* strictly on validation logits
 python -m src.calibration --project-root .
 
-# 8. Run frozen evaluation, McNemar significance tests, and generate figures/tables
+# 8. Freeze model selection and emit held-out test outputs for baselines & fine-tuned ResNet-50
+python -m src.train_baselines --project-root . --include-test
+python -m src.train_finetune --project-root . --eval-only --include-test
+
+# 9. Run frozen evaluation, McNemar significance tests, and generate figures/tables
 python -m src.evaluate --project-root .
+
+# 10. Run unit test suite (41 tests)
+python -m unittest discover -s tests -p "test_*.py" -v
 ```
