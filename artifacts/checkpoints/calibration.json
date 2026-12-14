@@ -1,0 +1,13 @@
+{
+  "model_name": "finetuned_resnet50",
+  "temperature": 0.7186354142015792,
+  "threshold": 0.53,
+  "val_acc_at_tau": 0.9006622516556292,
+  "val_coverage_at_tau": 0.906,
+  "target_accuracy": 0.9,
+  "target_met": true,
+  "val_ece_before": 0.10442312423673833,
+  "val_ece_after": 0.03091214517939451,
+  "val_nll_before": 0.534676411757272,
+  "val_nll_after": 0.4816444760942914
+}

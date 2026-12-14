@@ -1,0 +1,156 @@
+{
+  "best_model_name": "finetuned_resnet50",
+  "mcnemar_proposed_model": "finetuned_resnet50",
+  "calibration": {
+    "model_name": "finetuned_resnet50",
+    "temperature": 0.7186354142015792,
+    "threshold": 0.53,
+    "val_acc_at_tau": 0.9006622516556292,
+    "val_coverage_at_tau": 0.906,
+    "target_accuracy": 0.9,
+    "target_met": true,
+    "val_ece_before": 0.10442312423673833,
+    "val_ece_after": 0.03091214517939451,
+    "val_nll_before": 0.534676411757272,
+    "val_nll_after": 0.4816444760942914
+  },
+  "models": {
+    "knn_color": {
+      "val_top1_acc": 0.204,
+      "val_top3_acc": 0.402,
+      "val_macro_f1": 0.19781241072265912,
+      "test_top1_acc": 0.148,
+      "test_top3_acc": 0.384,
+      "test_macro_f1": 0.14142005363057994,
+      "test_per_class_f1": {
+        "beetles": 0.13333333333333333,
+        "butterflies_moths": 0.03636363636363636,
+        "bees": 0.0,
+        "wasps": 0.10526315789473684,
+        "ants": 0.2,
+        "flies": 0.14285714285714285,
+        "true_bugs": 0.23076923076923078,
+        "dragonflies_damselflies": 0.2,
+        "grasshoppers_crickets": 0.12,
+        "mantises": 0.24561403508771928
+      }
+    },
+    "knn_resnet50": {
+      "val_top1_acc": 0.756,
+      "val_top3_acc": 0.9,
+      "val_macro_f1": 0.7565834716095199,
+      "test_top1_acc": 0.672,
+      "test_top3_acc": 0.856,
+      "test_macro_f1": 0.6667944198733355,
+      "test_per_class_f1": {
+        "beetles": 0.5957446808510638,
+        "butterflies_moths": 0.5909090909090909,
+        "bees": 0.7391304347826086,
+        "wasps": 0.32558139534883723,
+        "ants": 0.5357142857142857,
+        "flies": 0.7307692307692307,
+        "true_bugs": 0.43636363636363634,
+        "dragonflies_damselflies": 0.8771929824561403,
+        "grasshoppers_crickets": 0.875,
+        "mantises": 0.9615384615384616
+      }
+    },
+    "linear_probe_efficientnet_b0": {
+      "val_top1_acc": 0.77,
+      "val_top3_acc": 0.928,
+      "val_macro_f1": 0.771526844585417,
+      "test_top1_acc": 0.728,
+      "test_top3_acc": 0.884,
+      "test_macro_f1": 0.7158241034051724,
+      "test_per_class_f1": {
+        "beetles": 0.7368421052631579,
+        "butterflies_moths": 0.723404255319149,
+        "bees": 0.7659574468085106,
+        "wasps": 0.5405405405405406,
+        "ants": 0.5769230769230769,
+        "flies": 0.7547169811320755,
+        "true_bugs": 0.4186046511627907,
+        "dragonflies_damselflies": 0.9259259259259259,
+        "grasshoppers_crickets": 0.7719298245614035,
+        "mantises": 0.9433962264150944
+      }
+    },
+    "linear_probe_resnet50": {
+      "val_top1_acc": 0.804,
+      "val_top3_acc": 0.96,
+      "val_macro_f1": 0.804661719042198,
+      "test_top1_acc": 0.76,
+      "test_top3_acc": 0.908,
+      "test_macro_f1": 0.7514656824000702,
+      "test_per_class_f1": {
+        "beetles": 0.8,
+        "butterflies_moths": 0.7083333333333334,
+        "bees": 0.7142857142857143,
+        "wasps": 0.5263157894736842,
+        "ants": 0.64,
+        "flies": 0.75,
+        "true_bugs": 0.6037735849056604,
+        "dragonflies_damselflies": 0.8928571428571429,
+        "grasshoppers_crickets": 0.8979591836734694,
+        "mantises": 0.9811320754716981
+      }
+    },
+    "finetuned_resnet50": {
+      "val_top1_acc": 0.864,
+      "val_top3_acc": 0.962,
+      "val_macro_f1": 0.8655755976942006,
+      "test_top1_acc": 0.748,
+      "test_top3_acc": 0.936,
+      "test_macro_f1": 0.7369913731113336,
+      "test_per_class_f1": {
+        "beetles": 0.7796610169491526,
+        "butterflies_moths": 0.7450980392156863,
+        "bees": 0.7727272727272727,
+        "wasps": 0.43243243243243246,
+        "ants": 0.6382978723404256,
+        "flies": 0.7636363636363637,
+        "true_bugs": 0.5098039215686274,
+        "dragonflies_damselflies": 0.8771929824561403,
+        "grasshoppers_crickets": 0.851063829787234,
+        "mantises": 1.0
+      }
+    }
+  },
+  "calibrated_best_model": {
+    "model_name": "finetuned_resnet50",
+    "temperature": 0.7186354142015792,
+    "threshold": 0.53,
+    "val_acc_at_tau": 0.9006622516556292,
+    "val_coverage_at_tau": 0.906,
+    "val_ece_before": 0.10442312423673833,
+    "val_ece_after": 0.03091214517939451,
+    "val_nll_before": 0.534676411757272,
+    "val_nll_after": 0.4816444760942914,
+    "test_acc_at_tau": 0.8585858585858586,
+    "test_coverage_at_tau": 0.792,
+    "test_ece_before": 0.07218142332653167,
+    "test_ece_after": 0.0649660902931316,
+    "test_nll_before": 0.7732626047777873,
+    "test_nll_after": 0.7409486144428803
+  },
+  "mcnemar_tests": {
+    "vs_knn_resnet50": {
+      "n01": 12,
+      "n10": 31,
+      "discordant": 43,
+      "p_value": 0.005401572654591291
+    },
+    "vs_knn_color": {
+      "n01": 8,
+      "n10": 158,
+      "discordant": 166,
+      "p_value": 2.711909456947034e-37
+    }
+  },
+  "figures": {
+    "model_comparison.png": "artifacts/figures/model_comparison.png",
+    "confusion_matrix.png": "artifacts/figures/confusion_matrix.png",
+    "accuracy_coverage.png": "artifacts/figures/accuracy_coverage.png",
+    "sample_predictions.png": "artifacts/figures/sample_predictions.png"
+  }
+}
